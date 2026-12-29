@@ -36,7 +36,9 @@ async def call(path,body=None,cookie=""):
     for k,v in start["headers"]:
         if k.lower()==b"set-cookie": cookies.load(v.decode())
     token="ws_session="+cookies["ws_session"].value if "ws_session" in cookies else ""
-    return start["status"],json.loads(raw) if raw else {},token
+    try: body=json.loads(raw) if raw else {}
+    except (ValueError,UnicodeDecodeError): body=raw
+    return start["status"],body,token
 
 class LiveTests(unittest.TestCase):
     def run_api(self,*a): return asyncio.run(call(*a))
@@ -80,7 +82,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.run_api("/api/register",data)[0],409)
         self.assertEqual(self.run_api("/api/users",{"name":"Test Citizen","email":"citizen@example.org","password":"Another-test-password","role":"citizen"},admin)[0],200)
         _,_,citizen=self.run_api("/api/login",{"email":"citizen@example.org","password":"Another-test-password"})
-        self.assertEqual(self.run_api("/api/cameras",{},citizen)[0],403)
+        self.assertEqual(self.run_api("/api/cameras",{},citizen)[0],400)
         self.assertEqual(self.run_api("/api/sightings",{"lat":12,"lon":80,"description":"Test observation"},citizen)[0],200)
         self.assertEqual(self.run_api("/api/sightings/1/edit",{"lat":13,"lon":81,"description":"Updated observation"},citizen)[0],200)
         self.assertEqual(self.run_api("/api/sightings/1/archive",{},citizen)[0],200)
@@ -91,7 +93,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.run_api("/api/notifications/read",{"detection_id":did},admin)[0],200)
         _,notifications,_=self.run_api("/api/state",None,admin)
         self.assertIn(did,notifications["read_notifications"])
-        self.assertEqual(self.run_api("/api/notifications/read",{"all":True},citizen)[0],403)
+        self.assertEqual(self.run_api("/api/notifications/read",{"all":True},citizen)[0],200)
         self.assertEqual(self.run_api(f"/api/detections/{did}/edit",{"level":"Emergency zone","notes":"Reviewed in field"},admin)[0],200)
         self.assertEqual(self.run_api(f"/api/notifications/{did}/edit",{"note":"Follow up"},admin)[0],200)
         self.assertEqual(self.run_api(f"/api/notifications/{did}/archive",{},admin)[0],200)
@@ -110,18 +112,22 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.run_api(f"/api/incidents/{iid}/close",{"approved":True},admin)[0],200)
         _,s,_=self.run_api("/api/state",None,citizen)
         self.assertEqual(s["alerts"][0]["level"],"All clear")
-        self.assertNotIn("cameras",s)
+        self.assertEqual(s["cameras"],[])
         # Test route association with isolated evidence storage.
         import live_app
         import numpy as np
         from unittest.mock import patch
         evidence=Path(temp.name)/"route-evidence";evidence.mkdir()
+        with db() as c:
+            for zone in (1,2,3,4):
+                c.execute("INSERT INTO cameras(id,name,location,source_type,source,lat,lon,zone,corridor,owner_id) VALUES(?,?,'Test','browser','0',?,80,?,'Route A',1)",
+                          (10+zone,"Camera "+str(zone),12+zone/10,zone))
         with patch.object(live_app,"EVIDENCE",evidence):
             for zone in (1,2,3,4):
-                cam={"id":zone,"name":"Camera "+str(zone),"zone":zone,"corridor":"Route A","lat":12+zone/10,"lon":80}
-                live_app.record(cam,"Emergency zone" if zone==4 else "Zone "+str(zone),.9,[1,1,8,8],(10,10),np.zeros((10,10,3),dtype=np.uint8),str(zone))
+                cam={"id":10+zone,"name":"Camera "+str(zone),"zone":zone,"corridor":"Route A","lat":12+zone/10,"lon":80}
+                live_app.record(cam,"Home observation" if zone==1 else "Emergency zone",.9,[1,1,8,8],(10,10),np.zeros((10,10,3),dtype=np.uint8),str(zone))
         _,route,_=self.run_api("/api/state",None,admin)
-        self.assertEqual(len(route["emergency_events"]),1)
+        self.assertEqual(len(route["emergency_events"]),3)
         self.assertEqual(len(route["zone_links"]),3)
         emergency=route["emergency_events"][0]
         self.assertIsNotNone(emergency["previous_id"])
@@ -130,5 +136,46 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.run_api(f'/api/emergencies/{emergency["id"]}/acknowledge',{},admin)[0],200)
         _,ack,_=self.run_api("/api/state",None,admin)
         self.assertIsNotNone(ack["emergency_events"][0]["acknowledged_at"])
+        _,_,member=self.run_api("/api/login",{"email":"person1@example.org","password":"Another-test-password"})
+        _,_,other=self.run_api("/api/login",{"email":"person2@example.org","password":"Another-test-password"})
+        body={"name":"Member webcam","location":"Forest","source_type":"browser","source":"0",
+              "lat":14,"lon":81,"zone":1,"corridor":"Member route"}
+        self.assertEqual(self.run_api("/api/cameras",body,member)[0],400)
+        status,created,_=self.run_api("/api/cameras",{**body,"share_consent":True},member)
+        self.assertEqual(status,200);cid=created["id"]
+        _,mine,_=self.run_api("/api/state",None,member)
+        _,theirs,_=self.run_api("/api/state",None,other)
+        _,operations,_=self.run_api("/api/state",None,admin)
+        self.assertEqual([c["id"] for c in mine["cameras"]],[cid])
+        self.assertEqual(theirs["cameras"],[])
+        self.assertIn(cid,[c["id"] for c in operations["cameras"]])
+        self.assertGreaterEqual(operations["network_summary"]["registered_accounts"],3)
+        payload={"client":"member-browser-123456","frame":frame}
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/browser-frame",payload,member)[0],200)
+        status,jpeg,_=self.run_api(f"/api/cameras/{cid}/frame",None,admin)
+        self.assertEqual(status,200);self.assertIsInstance(jpeg,bytes)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/frame",None,other)[0],403)
+        with patch.object(live_app,"EVIDENCE",evidence):
+            live_app.record({"id":cid,"name":"Member webcam","zone":1,"corridor":"Member route"},
+                "Emergency zone",.9,[1,1,8,8],(10,10),np.zeros((10,10,3),dtype=np.uint8),"member-track")
+        _,mine,_=self.run_api("/api/state",None,member)
+        _,theirs,_=self.run_api("/api/state",None,other)
+        member_event=mine["emergency_events"][0]["id"]
+        self.assertEqual(theirs["emergency_events"],[])
+        self.assertEqual(self.run_api("/api/notifications/read",{"detection_id":member_event},other)[0],403)
+        self.assertEqual(self.run_api("/api/notifications/read",{"detection_id":member_event},member)[0],200)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/browser-frame",payload,other)[0],403)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/browser-frame",payload,admin)[0],403)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/control",{"enabled":False},other)[0],403)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/control",{"enabled":False},member)[0],200)
+        with patch.object(live_app.monitor,"start") as start:
+            status,rtsp,_=self.run_api("/api/cameras",{**body,"name":"Network","source_type":"rtsp",
+                "source":"rtsp://user:password@camera.example/stream","zone":2,"share_consent":True},member)
+            self.assertEqual(status,200);self.assertFalse(rtsp["approved"]);start.assert_not_called()
+            self.assertEqual(self.run_api(f'/api/cameras/{rtsp["id"]}/control',{"enabled":True},member)[0],409)
+            self.assertEqual(self.run_api(f'/api/cameras/{rtsp["id"]}/approve',{},member)[0],403)
+            self.assertEqual(self.run_api(f'/api/cameras/{rtsp["id"]}/approve',{},admin)[0],200)
+            start.assert_called_once()
+
 
 if __name__=="__main__": unittest.main()

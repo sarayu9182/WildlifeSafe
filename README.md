@@ -48,7 +48,7 @@ The bundled models/tiger-world.pt is a pretrained YOLO-World model configured to
 
 3. Open camera details to see live tiger IDs, bounding boxes and trails. Choose **Track history** to inspect saved positions. Captures appear in the detection review list after a track is confirmed.
 
-4. Edit each camera's zone and route in camera details. Use **Choose device** to select a different browser webcam.
+4. Edit each camera's role and route in camera details. Use **Choose device** to select a different browser webcam.
 
 
 
@@ -66,7 +66,7 @@ The bundled model uses Ultralytics YOLO-World. See https://docs.ultralytics.com/
 
 ## Reference image, GPS and notifications
 
-The supplied tiger image is stored at data/reference/tiger.png. Settings lets administrators replace it. Observation captures can receive a cosine similarity score calculated locally in the background with the cached CLIP image encoder. Emergency captures prioritize immediate warning and omit this score. The score compares visual features of the crop with the reference and cannot identify an individual tiger. The optional minimum reference similarity setting filters observation candidates before capture. Zone 4 bypasses this filter. Zero disables filtering, which is the default. Validate any threshold on representative positive and negative footage first.
+The supplied tiger image is stored at data/reference/tiger.png. Settings lets administrators replace it. Observation captures can receive a cosine similarity score calculated locally in the background with the cached CLIP image encoder. Emergency captures prioritize immediate warning and omit this score. The score compares visual features of the crop with the reference and cannot identify an individual tiger. The optional minimum reference similarity setting filters observation candidates before capture. Outside cameras bypass this filter. Zero disables filtering, which is the default. Validate any threshold on representative positive and negative footage first.
 
 Add browser webcams, server webcams or RTSP network cameras under Camera network. For RTSP, enter the camera's stream URL and credentials if required. The server needs network access to the camera. Browser webcams require permission and an open connected tab. This software connects to compatible hardware and does not supply a physical camera.
 
@@ -78,23 +78,23 @@ Camera alerts are stored in Notifications with per-operator read status. Enable 
 
 Open Geographic map to pan, zoom, fit markers, select a location and edit its coordinates. Enable real map tiles to display OpenStreetMap. This sends the viewed map area to the tile provider. Coordinates represent camera or reported sighting locations. Editing a sighting returns it to pending review.
 
-Detection log lets operators edit notes or archive records. Zones are assigned to cameras. The original model score and captured image are retained. Notifications supports personal notes, read status and removal from the operator's own list.
+Detection log lets operators edit notes or archive records. Camera roles are assigned to cameras. The original model score and captured image are retained. Notifications supports personal notes, read status and removal from the operator's own list.
 
-Use Arm emergency sound in the dashboard header. Test sound plays a sample. The browser must allow audio and the dashboard must remain open. Only Zone 4 emergencies trigger the emergency siren. Browser notifications can also be enabled from the account menu. These alerts do not provide an independent hardware siren or guaranteed background delivery.
+Use Arm emergency sound in the dashboard header. Test sound plays a sample. The browser must allow audio and the dashboard must remain open. Only outside-camera detections trigger the emergency siren. Browser notifications can also be enabled from the account menu. These alerts do not provide an independent hardware siren or guaranteed background delivery.
 
-## Camera zones and emergency response
+## Home and outside cameras
 
-In Camera network, edit each camera and assign its monitoring zone. Use the same route name for cameras along one route, for example Forest North. Existing cameras default to Zone 1 until configured.
+In Camera network, edit each camera and choose its role. Give the home camera and its outside cameras the same route name. A route can have one home camera and multiple outside cameras.
 
-* Zones 1, 2 and 3 record observations after three consecutive detections. They do not trigger emergency sounds or notifications.
-* Zone 4 is the emergency boundary. A tiger prediction triggers a capture and emergency on the first processed frame. A route name is required. This also warns if the earlier cameras missed the tiger.
-* The server plays a local Windows siren for up to 30 seconds by default. An operator can acknowledge the emergency in the dashboard to stop it. The server needs an interactive audio output and suitable system volume. Set WS_SERVER_SIREN=0 before starting to disable server audio.
-* The dashboard receives emergency events over a live stream and also polls as a fallback. Select Arm emergency sound to enable a repeating browser siren until acknowledgement. Browser audio requires a user gesture and an open tab. Test sound from Notifications.
-* The geographic map connects recent observations from earlier to later zones on the same route with green dashed lines. The route association window is configurable in Settings and defaults to 30 minutes. The map displays links from the last 24 hours.
+* The home camera records a quiet observation after three consecutive detections.
+* Every outside camera triggers an emergency capture and warning on its first tiger prediction. It does not wait for another camera or require a prior home observation.
+* The server plays a local Windows siren for up to 30 seconds by default. Acknowledge the emergency in the dashboard to stop it. The server needs an interactive audio output and suitable system volume. Set WS_SERVER_SIREN=0 before starting to disable server audio.
+* The dashboard receives emergency events over a live stream and polls as a fallback. Select Arm emergency sound to enable a repeating browser siren until acknowledgement. Browser audio requires a user gesture and an open tab. Test sound from Notifications.
+* The geographic map connects recent observations from different cameras on the same route with green dashed lines. The route association window is configurable in Settings and defaults to 30 minutes. The map displays links from the last 24 hours.
 
-Connections are estimates based on camera location, route name, zone order and time. They do not prove that the same tiger appeared at both cameras or show its exact travel path. Each marker is the camera location. A single camera cannot provide the animal's exact GPS position.
+Connections are estimates based on camera locations, route name and time. They do not prove that the same tiger appeared at both cameras or show its exact travel path. Markers represent camera locations. A single camera cannot provide the animal's exact GPS position.
 
-Zone 4 bypasses the optional reference similarity filter to avoid delaying an emergency. Detector confidence still applies. Validate camera placement, thresholds, false positives and missed detections with representative footage before operational use.
+Outside cameras bypass the optional reference similarity filter to avoid delaying an emergency. Detector confidence still applies. Validate camera placement, thresholds, false positives and missed detections with representative footage before operational use.
 
 ## Train with your own data
 
@@ -160,23 +160,18 @@ Tests use a temporary database and do not require cameras or model weights.
 
 
 
-## Multiple devices
+## Shared camera network
 
+All members must sign in to the same WildlifeSafe server. An administrator sees registered accounts, camera owners, live feeds and emergency events in Camera network and Overview. Members see and manage their own cameras and captures. Adding a camera requires consent to share its live feed, location and captures with authorized operators.
 
+Members can add a browser webcam or an RTSP camera. Browser webcams require the member to grant camera access and keep the connected tab open. RTSP submissions wait for an administrator to review the redacted stream address and approve the connection. The server must be able to reach the camera. Administrators can edit or archive cameras and assign the home/outside roles and route names. Use the same route name to connect cameras across members. Camera owners can also manage their own sources.
 
-Localhost is reachable only on the computer running the server. For a trusted network deployment, provision a certificate trusted by each client for the server hostname, then run:
-
-
+For multiple devices, localhost on one computer is not the shared server. Provision a certificate trusted by each client for the server hostname, then run:
 
 ~~~bat
-
 start-https.bat "C:\Certificates\server.pem" "C:\Certificates\server-key.pem"
-
 ~~~
 
+Clients open https://SERVER-HOSTNAME:8443/ and register or sign in. Restrict firewall access to authorized users. Configure SMTP and WS_REQUIRE_EMAIL_VERIFICATION=1 for verified citizen registration. Browser camera access requires trusted HTTPS or localhost.
 
-
-Clients can open https://SERVER-HOSTNAME:8443/ and register or sign in separately. The script listens on the network, so restrict firewall access to authorized users. Configure SMTP and WS_REQUIRE_EMAIL_VERIFICATION=1 before launching for verified citizen registration. Browser webcam capture requires a trusted HTTPS origin or localhost.
-
-
-
+Live detection, route associations and emergency notifications run on the shared server. Capacity depends on the server hardware and number of streams. Cross-camera links remain estimates. Test camera connectivity, audio and detection on the actual network before operational use.

@@ -37,7 +37,7 @@ class MonitorTests(unittest.TestCase):
             for _ in range(3):
                 result=mon.browser_frame(cam,buf.getvalue(),"browser-client-123456")
         self.assertTrue(result["detection_active"])
-        self.assertEqual(events,["Zone 1"])
+        self.assertEqual(events,["Home observation"])
         self.assertEqual(mon.status[1],"Live")
         mon.stop(1)
         self.assertIsNone(mon.latest(1)[0])
@@ -61,24 +61,22 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(events),1)
         self.assertEqual(events[0][-1],.9)
 
-    def test_zone_observation_and_immediate_emergency(self):
+    def test_home_is_quiet_and_other_cameras_alert_immediately(self):
         class Model:
             def predict(self,*args,**kwargs):
                 box=SimpleNamespace(xyxy=[np.array([10,10,30,30])],conf=np.array([.9]))
                 return [SimpleNamespace(boxes=[box])]
         events=[]
-        mon=CameraMonitor(".",lambda:{},lambda cam,level,*a:events.append((cam["id"],level)))
+        mon=CameraMonitor(".",lambda:{"reference_min":"0"},lambda cam,level,*a:events.append((cam["id"],level)))
         mon.tiger_ids=[0]
-        mon.reference.score=lambda *a:None
         frame=np.zeros((100,100,3),dtype=np.uint8)
-        for zone in (1,2,3):
-            tracks={}
-            for n in range(1,4):
-                tracks,_=mon.process_frame({"id":zone,"zone":zone},frame.copy(),Model(),tracks,n)
-        self.assertEqual(events,[(1,"Zone 1"),(2,"Zone 2"),(3,"Zone 3")])
-        tracks,_=mon.process_frame({"id":4,"zone":4},frame.copy(),Model(),{},1)
-        self.assertEqual(events[-1],(4,"Emergency zone"))
-        mon.process_frame({"id":4,"zone":4},frame.copy(),Model(),tracks,2)
-        self.assertEqual(len(events),4)
+        tracks={}
+        for n in range(1,4):
+            tracks,_=mon.process_frame({"id":1,"zone":1},frame.copy(),Model(),tracks,n)
+        self.assertEqual(events,[(1,"Home observation")])
+        for camera,zone in ((2,2),(3,3),(4,4)):
+            outside,_=mon.process_frame({"id":camera,"zone":zone},frame.copy(),Model(),{},1)
+            mon.process_frame({"id":camera,"zone":zone},frame.copy(),Model(),outside,2)
+        self.assertEqual(events[1:],[(2,"Emergency zone"),(3,"Emergency zone"),(4,"Emergency zone")])
 
 if __name__=="__main__": unittest.main()

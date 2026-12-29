@@ -250,7 +250,8 @@ class CameraMonitor:
         used=set()
         active=[]
         zone=max(1,min(4,int(cam.get("zone",1))))
-        label="Emergency zone" if zone==4 else "Zone "+str(zone)
+        emergency=zone!=1
+        label="Emergency zone" if emergency else "Home observation"
         for box,conf in sorted(boxes,key=lambda b:-b[1]):
             x1,y1,x2,y2=box
             x,y=(x1+x2)/(2*w),(y1+y2)/(2*h)
@@ -268,8 +269,8 @@ class CameraMonitor:
             trail=tr.setdefault("trail",[])
             trail.append([x,y])
             if len(trail)>40: del trail[:-40]
-            required=1 if zone==4 else 3
-            minimum=0 if zone==4 else float(cfg.get("reference_min","0"))
+            required=1 if emergency else 3
+            minimum=0 if emergency else float(cfg.get("reference_min","0"))
             if tr["count"]<required: continue
             if minimum>0:
                 stamp=time.monotonic()
@@ -290,7 +291,7 @@ class CameraMonitor:
             active.append({"id":key,"x":x,"y":y,"confidence":conf,"level":label})
             for a,b in zip(trail,trail[1:]):
                 cv2.line(frame,(int(a[0]*w),int(a[1]*h)),(int(b[0]*w),int(b[1]*h)),(150,220,170),2)
-            color=(55,65,220) if zone==4 else (103,192,110)
+            color=(55,65,220) if emergency else (103,192,110)
             cv2.rectangle(frame,(int(x1),int(y1)),(int(x2),int(y2)),color,2)
             cv2.putText(frame,f"Tiger {key[:6]} {label} {conf:.0%}",(int(x1),max(22,int(y1)-8)),cv2.FONT_HERSHEY_SIMPLEX,.65,color,2)
         with self.lock: self.active_tracks[cam["id"]]=active

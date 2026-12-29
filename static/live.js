@@ -26,10 +26,13 @@ let state=null,page='Overview',sig='',dialog=false,authMode='login',mapTiles=fal
 const browserStreams=new Map();
 const isLive=c=>!!c.has_frame;
 const ops=()=>['administrator','zoo staff','forest authority'].includes(state?.user.role);
+const network=()=>ops()||state?.user.role==='citizen';
+const canManageCamera=c=>admin()||(state?.user.role==='citizen'&&c.owner_id===state.user.id);
+const canStreamCamera=c=>c.owner_id===state?.user.id||(admin()&&c.owner_id==null);
 const admin=()=>state?.user.role==='administrator';
 const auth=()=>['administrator','forest authority'].includes(state?.user.role);
 const levelClass=l=>l==='Emergency zone'||l==='Red alert'?'red':l==='Zone 3'||l==='High alert'?'high':'low';
-const displayLevel=l=>({'Red alert':'Legacy crossing','High alert':'Legacy proximity','Low alert':'Legacy observation'}[l]||l);
+const displayLevel=l=>({'Red alert':'Legacy crossing','High alert':'Legacy proximity','Low alert':'Legacy observation','Zone 1':'Home observation','Emergency zone':'Outside camera emergency'}[l]||l);
 const tag=(s,c='')=>'<span class="tag '+c+'">'+e(displayLevel(s))+'</span>';
 const btn=(s,a,i='plus',cl='primary',id='')=>'<button type="button" class="'+cl+'" data-act="'+a+'" data-id="'+e(id)+'">'+ic(i)+e(s)+'</button>';
 const fmt=t=>t?new Date(t).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
@@ -62,19 +65,20 @@ setInterval(checkSiren,1000);
 let bannerSignature='';
 function updateEmergencyOverlay(){
   let el=document.getElementById('emergency-overlay');if(!el)return;
-  let html=ops()?emergencyBanner():'';
+  let html=network()?emergencyBanner():'';
   if(html!==bannerSignature){el.innerHTML=html;bannerSignature=html}
 }
 function syncEmergencyStream(){
-  if(!ops()){if(emergencyStream){emergencyStream.close();emergencyStream=null}return}
+  if(!network()){if(emergencyStream){emergencyStream.close();emergencyStream=null}return}
   if(!emergencyStream&&'EventSource' in window){
     emergencyStream=new EventSource('/api/emergency-stream');
     emergencyStream.addEventListener('emergency',()=>{refresh().catch(()=>{});});
   }
 }
+function cameraRole(c){return (c.zone||1)===1?'Home camera':'Outside camera'}
 function emergencyBanner(){
   let d=pendingEmergencies()[0];if(!d)return '';
-  return '<div class="emergency-banner" role="alert"><div><b>Emergency zone detected</b><p>'+
+  return '<div class="emergency-banner" role="alert"><div><b>Tiger detected outside home area</b><p>'+
     e(d.camera_name||'Camera')+' · '+e(d.corridor||'Route')+' · '+fmt(d.at)+'</p></div><div class="actions">'+
     btn('View capture','evidence','eye','btn',d.id)+btn('Acknowledge','ack-emergency','check','primary',d.id)+'</div></div>';
 }
@@ -92,7 +96,7 @@ function modal(title,body,wide=false){
 function close(){dialog=false;document.getElementById('dialogs').innerHTML=''}
 function nav(){
   let items=ops()?[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Incidents','alert'],['Sightings','pin'],['Warnings','bell'],['Response teams','users']]:
-    state.user.role==='field responder'?[['Overview','grid'],['My tasks','users'],['Report sighting','pin']]:[['Overview','grid'],['Report sighting','pin'],['My sightings','pin'],['Warnings','bell']];
+    state.user.role==='field responder'?[['Overview','grid'],['My tasks','users'],['Report sighting','pin']]:[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Report sighting','pin'],['My sightings','pin'],['Warnings','bell']];
   return '<div class="nav-label">Operations</div><div class="nav">'+items.map(([n,i])=>'<button data-nav="'+n+'" class="'+(page===n?'active':'')+'">'+ic(i)+e(n)+'</button>').join('')+'</div>'+
   (admin()?'<div class="nav-label">Management</div><div class="nav"><button data-nav="Settings" class="'+(page==='Settings'?'active':'')+'">'+ic('settings')+'Settings</button><button data-nav="Users" class="'+(page==='Users'?'active':'')+'">'+ic('users')+'Users</button><button data-nav="Audit log" class="'+(page==='Audit log'?'active':'')+'">'+ic('file')+'Audit log</button></div>':'');
 }
@@ -103,14 +107,14 @@ function render(){
     '<div class="side-foot"><div class="health"><b><span class="dot '+(live?'':'off')+'"></span>'+(live?'Monitoring active':'Monitoring idle')+'</b><small>'+live+' live camera'+(live===1?'':'s')+'</small></div>'+
     '<button class="profile" data-act="profile"><span class="avatar">'+e(u.name.split(' ').map(x=>x[0]).slice(0,2).join(''))+'</span><span><b>'+e(u.name)+'</b><small>'+e(u.role)+'</small></span>'+ic('down')+'</button></div></aside>'+
     '<div class="work"><header class="top"><div class="row"><button class="icon-btn mobile" data-act="menu" aria-label="Menu">'+ic('menu')+'</button><div class="crumb">Workspace '+ic('chevron')+' <b>'+e(page)+'</b></div></div>'+
-    '<div class="row">'+(ops()?'<button class="icon-btn" data-nav="Notifications" aria-label="Notifications">'+ic('bell')+unreadCount()+'</button>':'')+(ops()?btn(buzzerOn?'Sound armed':'Arm emergency sound','toggle-buzzer','bell',buzzerOn?'soft':'btn'):'')+'<span class="clock" id="clock"></span><span class="pill"><span class="dot"></span>LIVE SYSTEM</span></div></header><main>'+content()+'</main></div></div>';
+    '<div class="row">'+(network()?'<button class="icon-btn" data-nav="Notifications" aria-label="Notifications">'+ic('bell')+unreadCount()+'</button>':'')+(network()?btn(buzzerOn?'Sound armed':'Arm emergency sound','toggle-buzzer','bell',buzzerOn?'soft':'btn'):'')+'<span class="clock" id="clock"></span><span class="pill"><span class="dot"></span>LIVE SYSTEM</span></div></header><main>'+content()+'</main></div></div>';
   updateClock();refreshFrames();updateEmergencyOverlay();if(page==='Geographic map')geoMount();
 }
 function head(title,sub,action=''){return '<div class="page-head"><div><h1>'+e(title)+'</h1><p>'+e(sub)+'</p></div>'+action+'</div>'}
 function metric(name,val,note,icon,cl=''){return '<div class="metric"><div class="metric-top">'+e(name)+'<span class="metric-icon '+cl+'">'+ic(icon)+'</span></div><strong>'+e(val)+'</strong><small>'+e(note)+'</small></div>'}
 function panelHead(t,sub,action=''){return '<div class="panel-head"><div><h2>'+e(t)+'</h2><p>'+e(sub)+'</p></div>'+action+'</div>'}
 function content(){
-  if(page==='Overview')return ops()?overview():personal();
+  if(page==='Overview')return network()?overview():personal();
   if(page==='Camera network')return camerasPage();
   if(page==='Geographic map')return geoPage();
   if(page==='Detection log')return detectionsPage();
@@ -131,12 +135,12 @@ function overview(){
   return '<section class="hero"><div class="hero-copy"><div class="eyebrow">Wildlife intelligence</div><h1>Operations center</h1><p>Live tiger monitoring, evidence and field response.</p><div class="model-chip"><span class="dot '+(state.model_status==='Ready'?'':'off')+'"></span>Tiger model · '+e(state.model_status)+'</div></div><img class="tiger-art" src="/static/tiger-mark.svg" alt=""></section>'+
     (state.model_status!=='Ready'&&admin()?'<div class="notice warn"><div class="row" style="justify-content:space-between"><span>Camera preview works independently. Validate a trained tiger model to enable detection.</span>'+btn('Model settings','go-settings','settings','btn')+'</div></div>':'')+
     (state.reference_error&&admin()?'<div class="notice warn">Reference comparison is unavailable. Check Settings and the local CLIP model files.</div>':'')+
-    '<div class="metrics">'+metric('Live cameras',live+' / '+cams.length,'Connected sources','camera')+
-    metric('Emergency zone',count('Emergency zone'),'Pending review','alert','red')+
-    metric('Observations',ds.filter(d=>d.level.startsWith('Zone ')).length,'Zones 1-3','eye','high')+
+    '<div class="metrics">'+metric('Registered accounts',state.network_summary?.registered_accounts||0,'Network membership','users')+metric('Live cameras',live+' / '+cams.length,'Connected sources','camera')+
+    metric('Outside emergencies',count('Emergency zone'),'Pending review','alert','red')+
+    metric('Home observations',count('Home observation')+count('Zone 1'),'Quiet monitoring','eye','high')+
     metric('Open incidents',(state.incidents||[]).filter(i=>i.status==='Open').length,'Confirmed cases','shield')+'</div>'+
-    '<div class="split"><section class="panel">'+panelHead('Camera monitor','Live source frames and tiger bounding boxes',admin()?btn('Add camera','add-camera','plus','btn'):'')+
-    (cams.length?feedGrid(cams.slice(0,4)):'<div class="empty-feed"><div class="empty-inner"><div class="viewfinder">'+ic('camera')+'</div><h3>No cameras connected</h3><p>Add a camera source and configure a tiger model to start live monitoring.</p>'+
+    '<div class="split"><section class="panel">'+panelHead('Camera monitor','Live source frames and tiger bounding boxes',(admin()||state.user.role==='citizen')?btn('Add camera','add-camera','plus','btn'):'')+
+    (cams.length?feedGrid(cams):'<div class="empty-feed"><div class="empty-inner"><div class="viewfinder">'+ic('camera')+'</div><h3>No cameras connected</h3><p>Add a camera source and configure a tiger model to start live monitoring.</p>'+
       (admin()?btn('Configure model','go-settings','settings','soft'):'')+'</div></div>')+
     '<div class="panel-foot"><button class="link" data-nav="Camera network">Open camera network '+ic('chevron')+'</button></div></section>'+
     '<section class="panel">'+panelHead('Recent detections','Captured by live tiger monitors')+
@@ -145,14 +149,14 @@ function overview(){
     '<section class="panel section">'+panelHead('Geographic overview','Explore camera and sighting positions',
       '<button class="btn" data-nav="Geographic map">'+ic('map')+'Open map</button>')+
       '<div class="body"><p class="muted">'+cams.length+' camera locations · '+(state.sightings||[]).length+' reported sightings</p></div></section>'+
-    '<section class="panel section">'+panelHead('Monitoring zones','Set each camera to a route and zone.')+
-    '<div class="level-grid">'+[1,2,3,4].map(z=>'<div class="level-card">'+tag(z===4?'Emergency zone':'Zone '+z,z===4?'red':'low')+
-      '<p>'+(z===4?'Immediate emergency warning.':'Quiet observation and route recording.')+'</p></div>').join('')+'</div></section>';
+    '<section class="panel section">'+panelHead('Camera roles','Assign one home camera and the outside cameras to each route.')+
+    '<div class="level-grid"><div class="level-card">'+tag('Home camera','low')+'<p>Records tiger observations quietly.</p></div>'+
+    '<div class="level-card">'+tag('Outside camera','red')+'<p>Triggers an emergency on the first tiger detection.</p></div></div></section>';
 }
 function feedGrid(cams){
   return '<div class="feeds">'+cams.map(c=>'<div class="feed"><div class="frame">'+
     (c.has_frame?'<img class="live-frame" data-cid="'+c.id+'" src="/api/cameras/'+c.id+'/frame?t='+Date.now()+'" alt="Live frame from '+e(c.name)+'">':ic('camera'))+
-    tag(c.has_frame?'● LIVE':c.status)+'</div><div class="feed-info"><div class="row"><h3>'+e(c.name)+'</h3></div><p>'+e(c.location)+' · Zone '+e(c.zone||1)+' · '+e(c.status)+'</p>'+
+    tag(c.has_frame?'● LIVE':c.status)+'</div><div class="feed-info"><div class="row"><h3>'+e(c.name)+'</h3></div><p>'+e(c.location)+' · '+e(cameraRole(c))+' · '+e(c.status)+'</p><p>Owner: '+e(c.owner_name||'Operations')+'</p>'+
     '<button class="link" data-act="camera" data-id="'+c.id+'">Camera details '+ic('chevron')+'</button>'+
     (admin()&&c.source_type==='webcam'?' <button class="link" data-act="convert-browser" data-id="'+c.id+'">Use browser webcam</button>':'')+'</div></div>').join('')+'</div>';
 }
@@ -162,7 +166,7 @@ function activity(d){
     tag(d.level,levelClass(d.level))+'<p>'+e(cam?.name||d.camera_name||'Camera')+' · '+Math.round(d.confidence*100)+'%</p><p>'+fmt(d.at)+'</p></span></button>';
 }
 function camerasPage(){
-  return head('Camera network','Manage connected sources and inspect live frames.',admin()?btn('Add camera','add-camera'):'')+
+  return head('Camera network','Manage connected sources and inspect live frames.',(admin()||state.user.role==='citizen')?btn('Add camera','add-camera'):'')+
     '<section class="panel">'+panelHead('Camera sources','Server sources run continuously. Browser webcams require an open connected tab.')+
     ((state.cameras||[]).length?feedGrid(state.cameras):'<div class="empty-note">No camera sources configured.</div>')+'</section>';
 }
@@ -172,8 +176,8 @@ function detectionsPage(){
     ((state.detections||[]).map(d=>'<div class="list-row"><div>'+tag(d.level,levelClass(d.level))+
       '<h3>'+e(d.camera_name||'Camera')+'</h3><p>'+fmt(d.at)+' · '+e(d.status)+'</p>'+
       (d.notes?'<p>'+e(d.notes)+'</p>':'')+'</div><div class="actions">'+
-      btn('View','evidence','eye','btn',d.id)+btn('Edit','edit-detection','settings','btn',d.id)+
-      btn('Delete','delete-detection','x','danger',d.id)+'</div></div>').join('')||'<div class="empty-note">No captured detections.</div>')+'</section>';
+      btn('View','evidence','eye','btn',d.id)+(ops()?btn('Edit','edit-detection','settings','btn',d.id)+
+      btn('Delete','delete-detection','x','danger',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No captured detections.</div>')+'</section>';
 }
 function visibleNotifications(){
   return (state.emergency_events||[]).filter(d=>d.level==='Emergency zone'&&!state.notification_meta?.[String(d.id)]?.hidden);
@@ -281,41 +285,46 @@ function mapView(){
     '<span class="map-label">'+(mapTiles&&pts.length?'© OpenStreetMap contributors':'Coordinate view · geographic positions')+'</span></div>';
 }
 function zoneFields(c={}){
-  let z=c.zone||1;
-  return select('Monitoring zone','zone',[[1,'Zone 1 - observation'],[2,'Zone 2 - observation'],[3,'Zone 3 - observation'],[4,'Zone 4 - emergency']])
+  let z=(c.zone||1)===1?1:2;
+  return select('Camera role','zone',[[1,'Home camera - quiet'],[2,'Outside camera - emergency']])
     .replace('value="'+z+'"','value="'+z+'" selected')+
-    '<div class="field"><label>Route name</label><input name="corridor" maxlength="100" value="'+e(c.corridor||'')+'"></div>'+
-    '<p class="muted">Use the same route name for cameras along one route. Zone 4 triggers an emergency immediately.</p>';
+    '<div class="field"><label>Route name</label><input name="corridor" maxlength="100" required value="'+e(c.corridor||'')+'"></div>'+
+    '<p class="muted">Use one home camera per route. Give its outside cameras the same route name.</p>';
+}
+function cameraTypes(){
+  return state.user.role==='citizen'?[['browser','This browser webcam'],['rtsp','RTSP network camera']]:
+    [['browser','This browser webcam'],['webcam','Server webcam'],['rtsp','RTSP network camera'],['file','Video file on server']];
 }
 function cameraForm(){
   modal('Add camera source','<div class="notice">Browser webcam connects to this device after you allow camera access. RTSP and file sources run on the server.</div><form data-form="camera">'+
     field('Camera name','name')+field('Location name','location')+
-    select('Source type','source_type',[['browser','This browser’s webcam'],['webcam','Server webcam'],['rtsp','RTSP network camera'],['file','Video file on server']])+
+    select('Source type','source_type',cameraTypes())+
     field('Source (webcam index, RTSP URL or file path)','source','text','0')+
     '<div class="columns">'+field('Latitude','lat','number','','step="any" min="-85" max="85"')+
     field('Longitude','lon','number','','step="any" min="-180" max="180"')+'</div>'+
     '<div class="actions">'+btn('Use device GPS','gps','pin','btn')+'</div>' +
-    zoneFields()+submit('Add source')+'</form>');
+    zoneFields()+(state.user.role==='citizen'?'<label class="check"><input type="checkbox" name="share_consent" required>I agree to share this live feed, location and captures with authorized operators.</label>':'')+submit('Add source')+'</form>');
 }
 function cameraDetail(id){
   let c=(state.cameras||[]).find(x=>x.id===id);if(!c)return;
   modal(c.name,'<div class="frame" style="border-radius:10px">'+
     (c.has_frame?'<img class="live-frame" data-cid="'+id+'" src="/api/cameras/'+id+'/frame?t='+Date.now()+'" alt="Live camera frame">':ic('camera'))+
     tag(c.status,isLive(c)?'low':'high')+'</div><p class="muted" style="margin:10px 0">'+e(c.location)+' · '+e(c.source_type)+' · '+e(c.lat)+', '+e(c.lon)+'</p>'+
-    '<p class="muted">Zone '+e(c.zone||1)+' · '+e(c.corridor||'No route assigned')+'</p>' +
+    '<p class="muted">'+e(cameraRole(c))+' · '+e(c.corridor||'No route assigned')+' · Owner: '+e(c.owner_name||'Operations')+'</p>' +
     '<div data-track-cid="'+id+'" style="margin-top:10px">'+liveTrackTags(c)+'</div>'+
     (c.has_frame&&c.status!=='Live'?'<div class="notice warn" style="margin-top:10px">Preview is live. Tiger detection is unavailable. Configure and validate a tiger model in Settings.</div>':'')+
     '<div class="actions">'+btn('Track history','tracks','route','btn',id)+'</div>'+
-    (admin()?'<div class="actions">'+
+    (canManageCamera(c)?'<div class="actions">'+
       (c.source_type==='webcam'?btn('Use this browser camera','convert-browser','camera','primary',id):'')+
-      (c.source_type==='browser'&&!browserStreams.has(id)?btn('Connect browser camera','connect-browser','camera','primary',id):'')+
-      (c.source_type==='browser'&&browserStreams.has(id)?btn('Choose device','choose-device','camera','btn',id):'')+
+      (c.source_type==='browser'&&canStreamCamera(c)&&!browserStreams.has(id)?btn('Connect browser camera','connect-browser','camera','primary',id):'')+
+      (c.source_type==='browser'&&canStreamCamera(c)&&browserStreams.has(id)?btn('Choose device','choose-device','camera','btn',id):'')+
+      (admin()&&!c.approved?btn('Review and approve','approve-camera','check','primary',id):'')+
       btn('Edit source','edit-camera','settings','btn',id)+btn('Delete camera','archive-camera','x','danger',id)+
-      btn(c.enabled?'Stop monitor':'Start monitor','control',c.enabled?'x':'radio',c.enabled?'btn':'primary',id)+'</div>':''),true);
+      (c.approved&&(canStreamCamera(c)||c.source_type!=='browser'||admin()&&c.enabled)?btn(c.enabled?'Stop monitor':'Start monitor','control',c.enabled?'x':'radio',c.enabled?'btn':'primary',id):'')+'</div>':''),true);
 }
 function liveTrackTags(c){
   return (c.active_tracks||[]).length?'<div class="row">'+c.active_tracks.map(t=>
-    '<button class="soft" data-act="track-detail" data-id="'+c.id+'" data-track="'+e(t.id)+'">Tiger '+e(t.id.slice(0,6))+'</button>').join('')+'</div>':
+    '<button class="'+(t.level==='Emergency zone'?'danger':'soft')+'" data-act="track-detail" data-id="'+c.id+'" data-track="'+e(t.id)+'">Tiger '+e(t.id.slice(0,6))+(t.level==='Emergency zone'?' - Emergency':'')+'</button>').join('')+'</div>':
     '<p class="muted">No active tiger tracks.</p>';
 }
 async function trackList(cid){
@@ -350,7 +359,7 @@ function evidenceDetail(id){
     (Number.isFinite(d.reference_similarity)?'<p class="muted">Reference similarity: '+d.reference_similarity.toFixed(3)+' cosine score</p>':'')+
     (cam?'<p class="muted">Camera GPS: '+e(cam.lat)+', '+e(cam.lon)+'</p>':'')+
     '<div class="actions"><a class="btn" style="text-decoration:none" href="/api/detections/'+d.id+'/capture" download>'+ic('file')+'Download capture</a></div>'+
-    (d.status==='Pending'?'<div class="actions">'+btn('Reject','review','x','btn',id)+'<button class="primary" data-act="confirm" data-id="'+id+'">'+ic('check')+'Confirm observation</button></div>':'')+
+    (ops()&&d.status==='Pending'?'<div class="actions">'+btn('Reject','review','x','btn',id)+'<button class="primary" data-act="confirm" data-id="'+id+'">'+ic('check')+'Confirm observation</button></div>':'')+
     (d.incident_id?'<div class="actions">'+btn('View incident','incident','chevron','btn',d.incident_id)+'</div>':''),true);
 }
 function incidentDetail(id){
@@ -378,7 +387,7 @@ function actionForm(kind,id){
   }
   if(kind==='edit-camera'){
     let c=state.cameras.find(x=>x.id===id);
-    let types=select('Source type','source_type',[['browser','This browser’s webcam'],['webcam','Server webcam'],['rtsp','RTSP network camera'],['file','Video file on server']]).replace('value="'+c.source_type+'"','value="'+c.source_type+'" selected');
+    let types=select('Source type','source_type',cameraTypes()).replace('value="'+c.source_type+'"','value="'+c.source_type+'" selected');
     modal('Edit camera source','<form data-form="edit-camera" data-id="'+id+'">'+field('Camera name','name','text',c.name)+field('Location name','location','text',c.location)+types+
       '<div class="field"><label>New source (leave blank to keep current source)</label><input name="source" autocomplete="off"></div>'+
       '<div class="columns">'+field('Latitude','lat','number',c.lat,'step="any" min="-85" max="85"')+field('Longitude','lon','number',c.lon,'step="any" min="-180" max="180"')+'</div>'+zoneFields(c)+submit('Save source')+'</form>');return;
@@ -438,8 +447,8 @@ async function refresh(force=false){
   if(force||(changed&&!dialog&&!geo.editing&&!document.activeElement?.closest('form')))render();
   else refreshFrames();
   if(hadState&&s.emergency_events?.some(d=>!oldDetections.includes(d.id))){
-    toast('Emergency zone: tiger detected');checkSiren();
-    if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe emergency',{body:'Tiger detected in the emergency zone. Review the live camera.'})}catch(_){}}
+    toast('Outside camera: tiger detected');checkSiren();
+    if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe emergency',{body:'Tiger detected outside the home camera. Review the live camera.'})}catch(_){}}
   }
   checkSiren();
   if(hadState&&s.user.role==='citizen'&&s.alerts?.some(a=>!oldAlerts.includes(a.id))){
@@ -539,10 +548,10 @@ async function chooseDevice(id){
     select('Video device','device',devices.map((d,i)=>[d.deviceId,d.label||'Camera '+(i+1)]))+submit('Connect device')+'</form>');
 }
 function resumeBrowsers(){
-  if(!admin())return;
+  if(!network())return;
   for(let [key,device] of Object.entries(savedBrowsers())){
     let id=+key,c=(state.cameras||[]).find(x=>x.id===id);
-    if(c?.source_type==='browser'&&c.enabled&&!browserStreams.has(id)){
+    if(c?.source_type==='browser'&&c.enabled&&canStreamCamera(c)&&!browserStreams.has(id)){
       connectBrowser(id,false,device).catch(err=>{stopBrowser(id,true);toast(err.message,true)});
     }
   }
@@ -618,6 +627,14 @@ document.addEventListener('click',async ev=>{
       await api((a==='confirm-archive-camera'?'cameras/':'sightings/')+id+'/archive',{});
       close();await refresh(true);toast('Record removed');return;
     }
+    if(a==='approve-camera'){
+      let r=await api('cameras/'+id+'/source-review');
+      modal('Review network camera','<p>Verify the stream address and that this server should connect to it.</p><p><b>'+e(r.name)+'</b></p><p class="muted">'+e(r.source)+'</p>'+
+        '<div class="actions">'+btn('Cancel','close','x','btn')+btn('Approve connection','confirm-approve-camera','check','primary',id)+'</div>');return;
+    }
+    if(a==='confirm-approve-camera'){
+      await api('cameras/'+id+'/approve',{});close();await refresh(true);toast('Camera approved');return;
+    }
     if(a==='add-camera'){cameraForm();return}
     if(a==='camera'){cameraDetail(id);return}
     if(a==='tracks'){await trackList(id);return}
@@ -665,12 +682,12 @@ document.addEventListener('submit',async ev=>{
     else if(kind==='settings')await api('settings',b);
     else if(kind==='home-area')await api('home-area',{...b,consent:!!b.consent});
     else if(kind==='camera'){
-      let r=await api('cameras',b);close();await refresh(true);
+      let r=await api('cameras',{...b,share_consent:!!b.share_consent});close();await refresh(true);
       if(b.source_type==='browser'){
         if(browserStreams.size)await chooseDevice(r.id);
         else await connectBrowser(r.id);
       }
-      else toast('Camera added and monitor started');
+      else toast(r.approved?'Camera added and monitor started':'Camera submitted for administrator approval');
       return;
     }
     else if(kind==='edit-camera')await api('cameras/'+id+'/edit',b);

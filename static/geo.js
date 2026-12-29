@@ -2,7 +2,7 @@
 const geo={center:null,zoom:13,selected:null,editing:false,tiles:localStorage.getItem('ws_map_tiles')==='yes',drag:null};
 function geoPoints(){
   return [...(state.cameras||[]).map(c=>({key:'camera:'+c.id,kind:'camera',id:c.id,lat:+c.lat,lon:+c.lon,label:c.name,
-      detail:'Zone '+(c.zone||1)+' - '+c.location,zone:c.zone||1,level:(state.detections||[]).find(d=>d.camera_id===c.id)?.level})),
+      detail:((c.zone||1)===1?'Home camera':'Outside camera')+' - '+c.location,zone:c.zone||1,level:(state.detections||[]).find(d=>d.camera_id===c.id)?.level})),
     ...(state.sightings||[]).map(s=>({key:'sighting:'+s.id,kind:'sighting',id:s.id,lat:+s.lat,lon:+s.lon,
       label:'Sighting '+s.id,detail:s.status}))].filter(p=>Number.isFinite(p.lat)&&Number.isFinite(p.lon));
 }
@@ -40,7 +40,7 @@ function geoPage(){
 function geoPanel(){
   let side=document.getElementById('geo-side');if(!side)return;
   let pts=geoPoints(),p=pts.find(x=>x.key===geo.selected);
-  let editable=p&&(p.kind==='sighting'||admin());
+  let editable=p&&(p.kind==='sighting'||canManageCamera((state.cameras||[]).find(c=>c.id===p.id)));
   side.innerHTML=(p?'<div class="geo-selection"><small>Selected location</small><h3>'+e(p.label)+'</h3><p>'+e(p.detail||p.kind)+'</p>'+
     (geo.editing?'<div class="field"><label>Latitude</label><input id="geo-lat" type="number" step="any" min="-85" max="85" value="'+(geo.draft?.lat??p.lat)+'"></div>'+
       '<div class="field"><label>Longitude</label><input id="geo-lon" type="number" step="any" min="-180" max="180" value="'+(geo.draft?.lon??p.lon)+'"></div>'+
@@ -97,7 +97,7 @@ function geoDraw(){
     let px=w/2+dx,py=y-top;
     if(px< -25||px>w+25||py< -25||py>h+25)continue;
     html+='<button class="geo-marker '+p.kind+' '+(p.key===geo.selected?'selected':'')+'" data-geo-key="'+e(p.key)+'" title="'+e(p.label)+'" aria-label="'+e(p.label)+'" style="left:'+px+'px;top:'+py+'px">'+
-      (p.kind==='camera'?'Z'+p.zone:'S')+'</button>';
+      (p.kind==='camera'?(p.zone===1?'H':'!'):'S')+'</button>';
   }
   markerLayer.innerHTML=html;
 }
