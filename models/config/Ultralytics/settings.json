@@ -1,0 +1,19 @@
+{
+  "settings_version": "0.0.8",
+  "datasets_dir": "C:\\Users\\datasets",
+  "weights_dir": "C:\\Users\\yende\\OneDrive\\Documents\\Desktop\\WildlifeSafe\\models\\cache",
+  "runs_dir": "C:\\Users\\yende\\runs",
+  "uuid": "a2567953e12f972972aab4adc7e86b72aac96bf33d7d5cd8efa8ef10be8c1b36",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "mlflow": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}
