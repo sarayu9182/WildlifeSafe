@@ -23,6 +23,8 @@ class CameraMonitor:
         self.failed_at=0
         self.model_error=""
         self.active_tracks={}
+        self.telemetry={}
+        self.recorder=None
         from reference_matcher import ReferenceMatcher
         self.reference=ReferenceMatcher(self.root)
 
@@ -98,12 +100,14 @@ class CameraMonitor:
             thread.start()
 
     def stop(self,cid):
+        if self.recorder: self.recorder.stop(cid,wait=False)
         with self.lock:
             worker=self.workers.get(cid)
             if worker: worker[1].set()
             self.status[cid]="Stopped"
             self.frames.pop(cid,None)
             self.active_tracks.pop(cid,None)
+            self.telemetry.pop(cid,None)
         with self.browser_lock: self.browser_sessions.pop(cid,None)
 
     def stop_all(self):
@@ -153,7 +157,8 @@ class CameraMonitor:
                 self.browser_sessions[cid]=session
             session["time"]=t
             session["number"]+=1
-            model=self.optional_model()
+            home=int(cam.get("zone",1))==1
+            model=None if home else self.optional_model()
             output=jpeg
             if model is not None:
                 try:
@@ -167,16 +172,17 @@ class CameraMonitor:
                     output=jpeg
             session["time"]=time.monotonic()
             with self.lock:
-                if output: self.frames[cid]=output
+                if output: self.publish_frame(cid,output)
                 if model is None: self.active_tracks.pop(cid,None)
-                self.status[cid]="Live" if model is not None else "Live - detection unavailable"
-            return {"detection_active":model is not None,"detail":self.model_error if model is None else ""}
+                self.status[cid]="Live · viewing only" if home else ("Live" if model is not None else "Live - detection unavailable")
+            return {"detection_active":model is not None,"view_only":home,"detail":self.model_error if model is None and not home else ""}
 
     def run(self,cam,stop):
         cid=cam["id"]
+        home=int(cam.get("zone",1))==1
         try:
             import cv2
-            model=self.optional_model()
+            model=None if home else self.optional_model()
         except Exception as e:
             with self.lock: self.status[cid]="Setup required: "+str(e)[:160]
             return
@@ -189,7 +195,7 @@ class CameraMonitor:
         last_config=0
         try:
             while not stop.is_set():
-                if model is None: model=self.optional_model()
+                if model is None and not home: model=self.optional_model()
                 if cap is None or not cap.isOpened():
                     if cap is not None: cap.release()
                     cap=self.open_capture(cv2,source,cam["source_type"])
@@ -218,8 +224,8 @@ class CameraMonitor:
                     tracks,jpeg=self.process_frame(cam,frame,None,{},frame_no)
                 if jpeg and not stop.is_set():
                     with self.lock:
-                        self.frames[cid]=jpeg
-                        self.status[cid]="Live" if model else "Live · detection unavailable"
+                        self.publish_frame(cid,jpeg)
+                        self.status[cid]="Live · viewing only" if home else ("Live" if model else "Live · detection unavailable")
                 # Limit CPU usage and preserve file playback timing.
                 stop.wait(.08 if cam["source_type"]!="file" else max(.01,1/max(1,cap.get(cv2.CAP_PROP_FPS) or 25)))
         except Exception:
@@ -229,16 +235,40 @@ class CameraMonitor:
         finally:
             if cap is not None: cap.release()
 
+    def publish_frame(self,cid,jpeg):
+        if self.recorder: self.recorder.submit(cid,jpeg)
+        with self.lock:
+            t=time.monotonic()
+            stats=self.telemetry.setdefault(cid,{})
+            previous=stats.get("last_frame")
+            if previous is not None and 0<t-previous<10:
+                rate=1/(t-previous)
+                stats["fps"]=round(.8*stats.get("fps",rate)+.2*rate,1)
+            stats["last_frame"]=t
+            self.frames[cid]=jpeg
+
+    def health(self,cid):
+        with self.lock:
+            stats=self.telemetry.get(cid,{})
+            age=round(time.monotonic()-stats["last_frame"],1) if "last_frame" in stats else None
+            return {"frame_age":age,"fps":stats.get("fps"),"inference_ms":stats.get("inference_ms")}
+
     def process_frame(self,cam,frame,model,tracks,frame_no):
         import cv2
+        if int(cam.get("zone",1))==1:
+            model=None
+            tracks={}
         if model is None:
             with self.lock: self.active_tracks.pop(cam["id"],None)
             ok,jpeg=cv2.imencode(".jpg",frame)
             return tracks, jpeg.tobytes() if ok else None
         h,w=frame.shape[:2]
         cfg=self.get_config()
+        started=time.monotonic()
         with self.model_lock:
             result=model.predict(frame,classes=self.tiger_ids,conf=float(cfg.get("confidence","0.55")),verbose=False)[0]
+        with self.lock:
+            self.telemetry.setdefault(cam["id"],{})["inference_ms"]=round((time.monotonic()-started)*1000)
         boxes=[]
         source_frame=frame.copy()
         for box in result.boxes:
@@ -250,8 +280,9 @@ class CameraMonitor:
         used=set()
         active=[]
         zone=max(1,min(4,int(cam.get("zone",1))))
-        emergency=zone!=1
-        label="Emergency zone" if emergency else "Home observation"
+        entrance=cam.get("camera_type")=="Forest Entrance Camera"
+        emergency=zone!=1 and not entrance
+        label="Entrance observation" if entrance else ("Emergency zone" if emergency else "Home observation")
         for box,conf in sorted(boxes,key=lambda b:-b[1]):
             x1,y1,x2,y2=box
             x,y=(x1+x2)/(2*w),(y1+y2)/(2*h)
@@ -269,8 +300,8 @@ class CameraMonitor:
             trail=tr.setdefault("trail",[])
             trail.append([x,y])
             if len(trail)>40: del trail[:-40]
-            required=1 if emergency else 3
-            minimum=0 if emergency else float(cfg.get("reference_min","0"))
+            required=max(1,min(5,int(cfg.get("confirmation_frames",1)))) if emergency else 3
+            minimum=0 if emergency or entrance else float(cfg.get("reference_min","0"))
             if tr["count"]<required: continue
             if minimum>0:
                 stamp=time.monotonic()
@@ -288,7 +319,12 @@ class CameraMonitor:
             if self.track_record and stamp-tr.get("last_sample",-100)>=1:
                 self.track_record(cam,key,x,y,box,w,h)
                 tr["last_sample"]=stamp
-            active.append({"id":key,"x":x,"y":y,"confidence":conf,"level":label})
+            dx=x-trail[max(0,len(trail)-6)][0]
+            dy=y-trail[max(0,len(trail)-6)][1]
+            direction="Stationary"
+            if math.hypot(dx,dy)>.015:
+                direction=("Right" if dx>0 else "Left") if abs(dx)>=abs(dy) else ("Down" if dy>0 else "Up")
+            active.append({"id":key,"x":x,"y":y,"confidence":conf,"level":label,"direction":direction})
             for a,b in zip(trail,trail[1:]):
                 cv2.line(frame,(int(a[0]*w),int(a[1]*h)),(int(b[0]*w),int(b[1]*h)),(150,220,170),2)
             color=(55,65,220) if emergency else (103,192,110)

@@ -68,6 +68,8 @@ def init():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,role TEXT NOT NULL,hash TEXT NOT NULL,lat REAL,lon REAL,failures INTEGER DEFAULT 0,locked REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid INTEGER,expires REAL);
+        CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY,camera_id INTEGER NOT NULL,started REAL NOT NULL,duration REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_recordings_camera_time ON recordings(camera_id,started);
         CREATE TABLE IF NOT EXISTS cameras(id INTEGER PRIMARY KEY,name TEXT,location TEXT,source_type TEXT,source TEXT,lat REAL,lon REAL,line REAL DEFAULT .55,enabled INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS detections(id INTEGER PRIMARY KEY,camera_id INTEGER,level TEXT,confidence REAL,at TEXT,track TEXT,box TEXT,frame_w INTEGER,frame_h INTEGER,image TEXT,status TEXT DEFAULT 'Pending',incident_id INTEGER);
         CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY,title TEXT,camera_id INTEGER,status TEXT,opened TEXT,closed TEXT);
@@ -91,9 +93,9 @@ def init():
         """)
         for table, additions in {
             "users":{"disabled":"INTEGER DEFAULT 0"},
-            "cameras":{"member_shared":"INTEGER DEFAULT 0","archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
+            "cameras":{"camera_type":"TEXT DEFAULT ''","gate_state":"TEXT DEFAULT 'Unknown'","member_shared":"INTEGER DEFAULT 0","archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
             "sightings":{"archived":"INTEGER DEFAULT 0"},
-            "detections":{"reference_similarity":"REAL","archived":"INTEGER DEFAULT 0","notes":"TEXT DEFAULT ''"},
+            "detections":{"camera_type":"TEXT DEFAULT ''","gate_state":"TEXT DEFAULT 'Unknown'","reference_similarity":"REAL","archived":"INTEGER DEFAULT 0","notes":"TEXT DEFAULT ''"},
         }.items():
             existing={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
             for name,definition in additions.items():
@@ -117,8 +119,8 @@ def record(cam,level,conf,box,size,frame,track,similarity=None):
     filename=key+".jpg"
     (EVIDENCE/filename).write_bytes(encoded.tobytes())
     with db() as c:
-        did=c.execute("INSERT INTO detections(camera_id,level,confidence,at,track,box,frame_w,frame_h,image,reference_similarity) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (cam["id"],level,conf,now(),track,json.dumps(box),size[0],size[1],filename,similarity)).lastrowid
+        did=c.execute("INSERT INTO detections(camera_id,level,confidence,at,track,box,frame_w,frame_h,image,reference_similarity,camera_type,gate_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (cam["id"],level,conf,now(),track,json.dumps(box),size[0],size[1],filename,similarity,cam.get("camera_type",""),cam.get("gate_state","Unknown"))).lastrowid
         zone=int(cam.get("zone",1));corridor=str(cam.get("corridor","") or "").strip()
         stamp=time.time();previous=None
         if corridor:
@@ -134,7 +136,7 @@ def record(cam,level,conf,box,size,frame,track,similarity=None):
                   (did,cam["id"],zone,corridor,lat,lon,stamp,previous))
         audit(c,"Camera "+cam["name"],level+" · tiger detected")
     if level=="Emergency zone": siren.start(did)
-    elif similarity is None: queue_comparison(did,frame,box)
+    elif level!="Entrance observation" and similarity is None: queue_comparison(did,frame,box)
 
 def record_track(cam,track,x,y,box,w,h):
     with db() as c:
@@ -143,6 +145,13 @@ def record_track(cam,track,x,y,box,w,h):
 
 init()
 monitor=CameraMonitor(ROOT,config,record,record_track)
+from recording import VideoRecorder
+RECORDINGS=Path(os.getenv("WS_RECORDINGS_DIR",str(DB.parent/"recordings")))
+def save_segment(cid,name,started,duration):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO recordings VALUES(?,?,?,?)",(name,cid,started,duration))
+recorder=VideoRecorder(RECORDINGS,save_segment)
+monitor.recorder=recorder
 
 @app.on_event("startup")
 def start_cameras():
@@ -151,6 +160,7 @@ def start_cameras():
 @app.on_event("shutdown")
 def stop_cameras():
     monitor.stop_all()
+    recorder.stop_all()
     siren.stop()
 
 def identity(request):
@@ -301,9 +311,15 @@ def network_state(c,u,result):
     cams=query(c,"SELECT c.*,u.name AS owner_name FROM cameras c LEFT JOIN users u ON u.id=c.owner_id WHERE c.archived=0 AND "+scope+" ORDER BY c.id",args)
     for cam in cams:
         frame,status=monitor.latest(cam["id"])
+        health=monitor.health(cam["id"])
+        cam["health"]=health
+        cam["recording_status"]=recorder.status(cam["id"])
+        if health["frame_age"] is not None and health["frame_age"]>10:
+            status="Stream stalled"
+            frame=None
         cam["status"]=status if cam["approved"] else "Awaiting administrator approval"
         cam["has_frame"]=bool(frame) and bool(cam["approved"])
-        cam["active_tracks"]=[{"id":t["id"],"level":t["level"]} for t in monitor.tracking(cam["id"])] if cam["approved"] else []
+        cam["active_tracks"]=[{"id":t["id"],"level":t["level"],"confidence":t.get("confidence"),"direction":t.get("direction")} for t in monitor.tracking(cam["id"])] if cam["approved"] and frame else []
         cam.pop("source",None)
     result["cameras"]=cams
     accounts=c.execute("SELECT COUNT(*) FROM users WHERE disabled=0").fetchone()[0] if u["role"] in OPS else 1
@@ -312,8 +328,8 @@ def network_state(c,u,result):
     ds=""" FROM detections d JOIN cameras c ON c.id=d.camera_id
             LEFT JOIN zone_observations z ON z.detection_id=d.id
             LEFT JOIN emergency_ack a ON a.detection_id=d.id WHERE d.archived=0 AND """+scope
-    cols="SELECT d.*,c.name AS camera_name,z.corridor,z.zone,z.previous_id,a.at AS acknowledged_at"
-    result["detections"]=query(c,cols+ds+" ORDER BY d.id DESC LIMIT 150",args)
+    cols="SELECT d.*,c.name AS camera_name,c.location AS camera_location,z.corridor,z.zone,z.previous_id,a.at AS acknowledged_at"
+    result["detections"]=query(c,cols+ds+" AND d.level NOT IN ('Home observation','Zone 1') ORDER BY d.id DESC LIMIT 150",args)
     result["emergency_events"]=query(c,cols+ds+" AND d.level='Emergency zone' ORDER BY d.id DESC LIMIT 150",args)
     links="""SELECT a.lat AS from_lat,a.lon AS from_lon,b.lat AS to_lat,b.lon AS to_lon,
          a.camera_id AS from_camera,b.camera_id AS to_camera,b.zone,b.corridor,b.observed_at
@@ -353,7 +369,7 @@ def state(request:Request):
                     result["alerts"].append({k:a[k] for k in ("id","level","message","area","language","at")})
         if u["role"]=="administrator":
             result["reference_error"]=monitor.reference.error
-            result["settings"]={k:v for k,v in config().items() if k in ("model_path","confidence","reference_min","zone_window_minutes")}
+            result["settings"]={k:v for k,v in config().items() if k in ("model_path","confidence","reference_min","zone_window_minutes","confirmation_frames")}
             result["users"]=query(c,"SELECT id,name,email,role FROM users WHERE disabled=0")
             result["audit"]=query(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 100")
     return result
@@ -382,6 +398,31 @@ def frame(cid:int,request:Request):
     jpeg,status=monitor.latest(cid)
     if not jpeg: raise HTTPException(404,"No live frame")
     return Raw(jpeg,media_type="image/jpeg",headers={"Cache-Control":"no-store"})
+
+@app.get("/api/recordings")
+def list_recordings(request:Request,camera_id:int=None,before:float=None):
+    u=identity(request)
+    scope,args=camera_scope(u)
+    sql="""SELECT r.id,r.camera_id,r.started,r.duration,c.name AS camera_name,c.location
+           FROM recordings r JOIN cameras c ON c.id=r.camera_id WHERE """+scope
+    params=list(args)
+    if camera_id is not None: sql+=" AND r.camera_id=?";params.append(camera_id)
+    if before is not None: sql+=" AND r.started<?";params.append(before)
+    with db() as c:
+        return {"recordings":query(c,sql+" ORDER BY r.started DESC LIMIT 200",params)}
+
+@app.get("/api/recordings/{name}")
+def play_recording(name:str,request:Request):
+    u=identity(request)
+    if len(name)!=36 or not name.endswith(".mp4") or any(ch not in "0123456789abcdef" for ch in name[:-4]):
+        raise HTTPException(404,"Recording not found")
+    with db() as c:
+        row=c.execute("SELECT camera_id FROM recordings WHERE id=?",(name,)).fetchone()
+        if not row: raise HTTPException(404,"Recording not found")
+        camera_permission(u,get_camera(c,row["camera_id"]))
+    path=RECORDINGS/name
+    if not path.is_file(): raise HTTPException(404,"Recording file not found")
+    return FileResponse(path,media_type="video/mp4",headers={"Cache-Control":"private, no-store"})
 @app.get("/api/evidence/{filename}")
 def evidence(filename:str,request:Request):
     u=identity(request)
@@ -453,6 +494,9 @@ def settings(request:Request,b:dict):
     try: zone_window=int(b.get("zone_window_minutes",30))
     except (ValueError,TypeError): raise HTTPException(400,"Invalid route time window")
     if not 1<=zone_window<=1440: raise HTTPException(400,"Route window must be 1 to 1440 minutes")
+    try: confirmation=int(b.get("confirmation_frames",1))
+    except (ValueError,TypeError): raise HTTPException(400,"Invalid confirmation frame count")
+    if not 1<=confirmation<=5: raise HTTPException(400,"Confirmation frames must be 1 to 5")
     if reference_min>0 and not (DATA/"reference"/"tiger.png").is_file():
         raise HTTPException(400,"A reference image is required")
     with db() as c:
@@ -461,6 +505,7 @@ def settings(request:Request,b:dict):
         c.execute("INSERT OR REPLACE INTO settings VALUES('confidence',?)",(str(conf),))
         c.execute("INSERT OR REPLACE INTO settings VALUES('reference_min',?)",(str(reference_min),))
         c.execute("INSERT OR REPLACE INTO settings VALUES('zone_window_minutes',?)",(str(zone_window),))
+        c.execute("INSERT OR REPLACE INTO settings VALUES('confirmation_frames',?)",(str(confirmation),))
         audit(c,u["name"],"Updated tiger model settings")
         cams=query(c,"SELECT * FROM cameras WHERE enabled=1 AND archived=0 AND approved=1")
     if old.get("model_path","")!=path:
@@ -483,6 +528,16 @@ def zone_fields(b):
     if zone!=1 and not corridor: raise HTTPException(400,"Enter a route name for an outside camera")
     return zone,corridor
 
+CAMERA_TYPES=("Forest Entrance Camera","Village Border Camera","Forest Checkpost Camera",
+              "Residential Area Camera","Highway Crossing Camera")
+
+def camera_profile(b):
+    kind=str(b.get("camera_type","") or "")
+    gate=str(b.get("gate_state","Unknown") or "Unknown")
+    if kind and kind not in CAMERA_TYPES: raise HTTPException(400,"Invalid camera location type")
+    if gate not in ("Open","Closed","Unknown"): raise HTTPException(400,"Invalid gate status")
+    return kind,gate if kind=="Forest Entrance Camera" else "Unknown"
+
 def check_home_camera(c,zone,corridor,exclude=None):
     if zone==1 and corridor:
         other=c.execute("SELECT id FROM cameras WHERE archived=0 AND zone=1 AND corridor=? AND id<>? LIMIT 1",
@@ -496,6 +551,8 @@ def add_camera(request:Request,b:dict):
     if member and b.get("share_consent") is not True: raise HTTPException(400,"Consent to share the live feed with operators is required")
     name=text_field(b,"name");loc=text_field(b,"location");lat,lon=coords(b)
     zone,corridor=zone_fields(b)
+    kind,gate=camera_profile(b)
+    if kind: zone=2
     typ=b.get("source_type");src=text_field(b,"source",1000)
     if member and typ not in ("browser","rtsp"): raise HTTPException(400,"Members can add browser webcams or RTSP cameras")
     approved=0 if member and typ=="rtsp" else 1
@@ -515,6 +572,7 @@ def add_camera(request:Request,b:dict):
         check_home_camera(c,zone,corridor)
         cid=c.execute("""INSERT INTO cameras(name,location,source_type,source,lat,lon,line,zone,corridor,enabled,owner_id,approved,shared)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)""",(name,loc,typ,src,lat,lon,line,zone,corridor,approved,u["id"],approved)).lastrowid
+        c.execute("UPDATE cameras SET camera_type=?,gate_state=? WHERE id=?",(kind,gate,cid))
         if b.get("member_share_consent") is True:
             c.execute("UPDATE cameras SET member_shared=1 WHERE id=?",(cid,))
         audit(c,u["name"],"Added camera "+name)
@@ -527,6 +585,8 @@ def edit_camera(cid:int,request:Request,b:dict):
     u=identity(request)
     name=text_field(b,"name");loc=text_field(b,"location");lat,lon=coords(b)
     zone,corridor=zone_fields(b)
+    kind,gate=camera_profile(b)
+    if kind: zone=2
     typ=b.get("source_type")
     src=str(b.get("source","")).strip()
     with db() as c:
@@ -550,6 +610,8 @@ def edit_camera(cid:int,request:Request,b:dict):
         if typ=="browser": approved=1
         c.execute("UPDATE cameras SET name=?,location=?,lat=?,lon=?,source_type=?,source=?,zone=?,corridor=?,approved=?,enabled=? WHERE id=?",
                   (name,loc,lat,lon,typ,src,zone,corridor,approved,int(bool(cam["enabled"]) and bool(approved)),cid))
+        if "camera_type" in b:
+            c.execute("UPDATE cameras SET camera_type=?,gate_state=? WHERE id=?",(kind,gate,cid))
         audit(c,u["name"],"Updated camera "+name)
         updated=dict(c.execute("SELECT * FROM cameras WHERE id=?",(cid,)).fetchone())
     if updated["enabled"]: monitor.start(updated)
@@ -869,7 +931,7 @@ def edit_notification(did:int,request:Request,b:dict):
     if len(note)>1000: raise HTTPException(400,"Note is too long")
     with db() as c:
         d=detection_permission(c,u,did)
-        if d["archived"] or d["level"]!="Emergency zone": raise HTTPException(404,"Notification not found")
+        if d["archived"] or d["level"] not in ("Emergency zone","Entrance observation"): raise HTTPException(404,"Notification not found")
         c.execute("INSERT INTO notification_meta(uid,detection_id,note,hidden) VALUES(?,?,?,0) ON CONFLICT(uid,detection_id) DO UPDATE SET note=excluded.note",(u["id"],did,note))
     return {"ok":True}
 
@@ -878,7 +940,7 @@ def archive_notification(did:int,request:Request):
     u=identity(request)
     with db() as c:
         d=detection_permission(c,u,did)
-        if d["archived"] or d["level"]!="Emergency zone": raise HTTPException(404,"Notification not found")
+        if d["archived"] or d["level"] not in ("Emergency zone","Entrance observation"): raise HTTPException(404,"Notification not found")
         c.execute("INSERT INTO notification_meta(uid,detection_id,hidden) VALUES(?,?,1) ON CONFLICT(uid,detection_id) DO UPDATE SET hidden=1",(u["id"],did))
     return {"ok":True}
 

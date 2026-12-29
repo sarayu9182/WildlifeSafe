@@ -84,9 +84,21 @@ Use Arm emergency sound in the dashboard header. Test sound plays a sample. The 
 
 ## Home and outside cameras
 
+Camera network also supports Forest Entrance, Village Border, Forest Checkpost,
+Residential Area and Highway Crossing location types. Forest Entrance cameras
+track and capture a tiger after three consecutive detections and send a location
+notification. The gate status is entered by an operator and saved with the
+observation. The camera does not determine whether the gate is physically open.
+The other four types use the outside camera emergency workflow. Notifications
+include suggested actions for the location. Operators review the feed and contact
+the responsible team.
+
+Existing cameras retain their current behavior until their location type is
+changed in Camera network.
+
 In Camera network, edit each camera and choose its role. Give the home camera and its outside cameras the same route name. A route can have one home camera and multiple outside cameras.
 
-* The home camera records a quiet observation after three consecutive detections.
+* The home camera shows live video only. It does not run tiger detection, save new tiger captures, track animals or trigger alerts.
 * Every outside camera triggers an emergency capture and warning on its first tiger prediction. It does not wait for another camera or require a prior home observation.
 * The server plays a local Windows siren for up to 30 seconds by default. Acknowledge the emergency in the dashboard to stop it. The server needs an interactive audio output and suitable system volume. Set WS_SERVER_SIREN=0 before starting to disable server audio.
 * The dashboard receives emergency events over a live stream and polls as a fallback. Select Arm emergency sound to enable a repeating browser siren until acknowledgement. Browser audio requires a user gesture and an open tab. Test sound from Notifications.
@@ -159,6 +171,20 @@ python -m unittest discover -s tests -v
 Tests use a temporary database and do not require cameras or model weights.
 
 
+
+## Video recordings
+
+Connected cameras automatically record video, including cameras in live view only
+mode. Open Recordings to select a camera and play a saved segment. Segments close
+about every 60 seconds or when the feed stops. Video is saved at 5 frames per
+second without audio, including any overlays shown in the live feed.
+
+Install dependencies with `python -m pip install -r requirements.txt` before
+starting the server. The encoder is supplied by imageio-ffmpeg or an installed
+ffmpeg executable. Videos are stored under `data/recordings` beside the live
+database by default. Set `WS_RECORDINGS_DIR` to use another disk. Recordings
+are retained until managed on the server, so monitor free disk space. Playback
+uses the same camera access permissions as the live feed.
 
 ## Shared camera network
 

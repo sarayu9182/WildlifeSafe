@@ -27,6 +27,7 @@ const browserStreams=new Map();
 const isLive=c=>!!c.has_frame;
 const ops=()=>['administrator','zoo staff','forest authority'].includes(state?.user.role);
 const network=()=>ops()||state?.user.role==='citizen';
+let savedRecordings=[],recordingCamera='',recordingBefore=null;
 const canManageCamera=c=>admin()||(state?.user.role==='citizen'&&c.owner_id===state.user.id);
 const canStreamCamera=c=>c.owner_id===state?.user.id||(admin()&&c.owner_id==null);
 const admin=()=>state?.user.role==='administrator';
@@ -75,7 +76,7 @@ function syncEmergencyStream(){
     emergencyStream.addEventListener('emergency',()=>{refresh().catch(()=>{});});
   }
 }
-function cameraRole(c){return (c.zone||1)===1?'Home camera':'Outside camera'}
+function cameraRole(c){return c.camera_type||((c.zone||1)===1?'Home camera':'Outside camera')}
 function emergencyBanner(){
   let d=pendingEmergencies()[0];if(!d)return '';
   return '<div class="emergency-banner" role="alert"><div><b>Tiger detected outside home area</b><p>'+
@@ -97,6 +98,7 @@ function close(){dialog=false;document.getElementById('dialogs').innerHTML=''}
 function nav(){
   let items=ops()?[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Incidents','alert'],['Sightings','pin'],['Warnings','bell'],['Response teams','users']]:
     state.user.role==='field responder'?[['Overview','grid'],['My tasks','users'],['Report sighting','pin']]:[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Report sighting','pin'],['My sightings','pin'],['Warnings','bell']];
+  if(network())items.splice(2,0,['Recordings','file']);
   return '<div class="nav-label">Operations</div><div class="nav">'+items.map(([n,i])=>'<button data-nav="'+n+'" class="'+(page===n?'active':'')+'">'+ic(i)+e(n)+'</button>').join('')+'</div>'+
   (admin()?'<div class="nav-label">Management</div><div class="nav"><button data-nav="Settings" class="'+(page==='Settings'?'active':'')+'">'+ic('settings')+'Settings</button><button data-nav="Users" class="'+(page==='Users'?'active':'')+'">'+ic('users')+'Users</button><button data-nav="Audit log" class="'+(page==='Audit log'?'active':'')+'">'+ic('file')+'Audit log</button></div>':'');
 }
@@ -116,6 +118,7 @@ function panelHead(t,sub,action=''){return '<div class="panel-head"><div><h2>'+e
 function content(){
   if(page==='Overview')return network()?overview():personal();
   if(page==='Camera network')return camerasPage();
+  if(page==='Recordings')return recordingsPage();
   if(page==='Geographic map')return geoPage();
   if(page==='Detection log')return detectionsPage();
   if(page==='Notifications')return notificationsPage();
@@ -133,11 +136,11 @@ function overview(){
   const cams=state.cameras||[],ds=state.detections||[],live=cams.filter(isLive).length;
   const count=l=>ds.filter(d=>d.level===l&&d.status==='Pending').length;
   return '<section class="hero"><div class="hero-copy"><div class="eyebrow">Wildlife intelligence</div><h1>Operations center</h1><p>Live tiger monitoring, evidence and field response.</p><div class="model-chip"><span class="dot '+(state.model_status==='Ready'?'':'off')+'"></span>Tiger model · '+e(state.model_status)+'</div></div><img class="tiger-art" src="/static/tiger-mark.svg" alt=""></section>'+
-    (state.model_status!=='Ready'&&admin()?'<div class="notice warn"><div class="row" style="justify-content:space-between"><span>Camera preview works independently. Validate a trained tiger model to enable detection.</span>'+btn('Model settings','go-settings','settings','btn')+'</div></div>':'')+
+    (state.model_status!=='Ready'&&admin()&&(!cams.length||cams.some(c=>(c.zone||1)!==1))?'<div class="notice warn"><div class="row" style="justify-content:space-between"><span>Validate a trained tiger model to enable outside camera detection.</span>'+btn('Model settings','go-settings','settings','btn')+'</div></div>':'')+
     (state.reference_error&&admin()?'<div class="notice warn">Reference comparison is unavailable. Check Settings and the local CLIP model files.</div>':'')+
     '<div class="metrics">'+metric('Registered accounts',state.network_summary?.registered_accounts||0,'Network membership','users')+metric('Live cameras',live+' / '+cams.length,'Connected sources','camera')+
     metric('Outside emergencies',count('Emergency zone'),'Pending review','alert','red')+
-    metric('Home observations',count('Home observation')+count('Zone 1'),'Quiet monitoring','eye','high')+
+    metric('Home cameras',cams.filter(c=>(c.zone||1)===1).length,'Live view only','eye','high')+
     metric('Open incidents',(state.incidents||[]).filter(i=>i.status==='Open').length,'Confirmed cases','shield')+'</div>'+
     '<div class="split"><section class="panel">'+panelHead('Camera monitor','Live source frames and tiger bounding boxes',(admin()||state.user.role==='citizen')?btn('Add camera','add-camera','plus','btn'):'')+
     (cams.length?feedGrid(cams):'<div class="empty-feed"><div class="empty-inner"><div class="viewfinder">'+ic('camera')+'</div><h3>No cameras connected</h3><p>Add a camera source and configure a tiger model to start live monitoring.</p>'+
@@ -149,14 +152,18 @@ function overview(){
     '<section class="panel section">'+panelHead('Geographic overview','Explore camera and sighting positions',
       '<button class="btn" data-nav="Geographic map">'+ic('map')+'Open map</button>')+
       '<div class="body"><p class="muted">'+cams.length+' camera locations · '+(state.sightings||[]).length+' reported sightings</p></div></section>'+
-    '<section class="panel section">'+panelHead('Camera roles','Assign one home camera and the outside cameras to each route.')+
-    '<div class="level-grid"><div class="level-card">'+tag('Home camera','low')+'<p>Records tiger observations quietly.</p></div>'+
-    '<div class="level-card">'+tag('Outside camera','red')+'<p>Triggers an emergency on the first tiger detection.</p></div></div></section>';
+    '<section class="panel section">'+panelHead('Camera roles','Assign a location type in Camera network.')+
+    '<div class="level-grid"><div class="level-card">'+tag('Forest entrance','low')+'<p>Tracks tigers and sends a location notification with the recorded gate status.</p></div>'+
+    '<div class="level-card">'+tag('Border, checkpost, residential and highway','red')+'<p>Tracks tigers and triggers emergency alerts.</p></div></div></section>';
 }
 function feedGrid(cams){
   return '<div class="feeds">'+cams.map(c=>'<div class="feed"><div class="frame">'+
     (c.has_frame?'<img class="live-frame" data-cid="'+c.id+'" src="/api/cameras/'+c.id+'/frame?t='+Date.now()+'" alt="Live frame from '+e(c.name)+'">':ic('camera'))+
     tag(c.has_frame?'● LIVE':c.status)+'</div><div class="feed-info"><div class="row"><h3>'+e(c.name)+'</h3></div><p>'+e(c.location)+' · '+e(cameraRole(c))+' · '+e(c.status)+'</p><p>Owner: '+e(c.owner_name||'Operations')+'</p>'+
+    (c.has_frame?'<p class="muted">'+e(c.recording_status||'Idle')+'</p>':'')+
+    (c.has_frame?'<p class="muted">'+(c.health?.fps!=null?e(c.health.fps)+' fps · ':'')+
+      ((c.zone||1)!==1&&c.health?.inference_ms!=null?e(c.health.inference_ms)+' ms inference · ':'')+
+      e(c.active_tracks?.length||0)+' active tracks</p>':'')+
     '<button class="link" data-act="camera" data-id="'+c.id+'">Camera details '+ic('chevron')+'</button>'+
     (admin()&&c.source_type==='webcam'?' <button class="link" data-act="convert-browser" data-id="'+c.id+'">Use browser webcam</button>':'')+'</div></div>').join('')+'</div>';
 }
@@ -170,6 +177,21 @@ function camerasPage(){
     '<section class="panel">'+panelHead('Camera sources','Server sources run continuously. Browser webcams require an open connected tab.')+
     ((state.cameras||[]).length?feedGrid(state.cameras):'<div class="empty-note">No camera sources configured.</div>')+'</section>';
 }
+async function loadRecordings(older=false){
+  let params=new URLSearchParams();
+  if(recordingCamera)params.set('camera_id',recordingCamera);
+  if(older&&savedRecordings.length)params.set('before',String(savedRecordings.at(-1).started));
+  let r=await api('recordings?'+params.toString());
+  savedRecordings=older?[...savedRecordings,...r.recordings]:r.recordings;
+}
+function recordingsPage(){
+  return head('Recordings','Play saved video from connected cameras.',btn('Refresh','refresh-recordings','radio','btn'))+
+    '<section class="panel"><div class="body">'+select('Camera','recording-camera',[['','All cameras'],...(state.cameras||[]).map(c=>[c.id,c.name])]).replace('value="'+e(recordingCamera)+'"','value="'+e(recordingCamera)+'" selected')+
+    '<p class="muted">Videos appear after each recording segment closes, usually within one minute.</p>'+
+    (savedRecordings.length?savedRecordings.map(r=>'<div class="list-row"><div><h3>'+e(r.camera_name)+'</h3><p>'+e(r.location)+' · '+fmt(r.started*1000)+' · '+Math.round(r.duration)+' seconds</p></div>'+
+      btn('Play video','play-recording','eye','btn',r.id)+'</div>').join(''):'<div class="empty-note">No saved recordings yet.</div>')+
+    (savedRecordings.length>=200?'<div class="actions">'+btn('Load older','older-recordings','file','btn')+'</div>':'')+'</div></section>';
+}
 function detectionsPage(){
   return head('Detection log','Review and manage saved tiger captures.')+
     '<section class="panel">'+panelHead('Captured events','Original evidence and model scores are retained.')+
@@ -180,7 +202,16 @@ function detectionsPage(){
       btn('Delete','delete-detection','x','danger',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No captured detections.</div>')+'</section>';
 }
 function visibleNotifications(){
-  return (state.emergency_events||[]).filter(d=>d.level==='Emergency zone'&&!state.notification_meta?.[String(d.id)]?.hidden);
+  return (state.detections||[]).filter(d=>['Emergency zone','Entrance observation'].includes(d.level)&&!state.notification_meta?.[String(d.id)]?.hidden);
+}
+function responseGuidance(d){
+  if(d.level==='Entrance observation')return 'Review the entrance feed and confirm the gate status before taking action.';
+  return ({
+    'Village Border Camera':'Notify the responsible forest team and review nearby border cameras.',
+    'Forest Checkpost Camera':'Review the checkpost feed and notify the duty officer.',
+    'Residential Area Camera':'Notify local authorities and follow the community warning procedure.',
+    'Highway Crossing Camera':'Notify the responsible road authority and review the crossing from a safe location.'
+  })[d.camera_type]||'Review the live camera and contact the responsible response team.';
 }
 function unreadCount(){
   let n=visibleNotifications().filter(d=>!(state.read_notifications||[]).includes(d.id)).length;
@@ -192,11 +223,13 @@ function notificationsPage(){
     btn(buzzerOn?'Mute sound':'Arm emergency sound','toggle-buzzer','bell','btn'))+
     '<div class="actions">'+btn('Test sound','test-buzzer','radio','btn')+btn('Mark all read','read-all','check','btn')+'</div>'+
     '<section class="panel section">'+(ds.map(d=>'<div class="list-row"><div>'+tag(d.level,levelClass(d.level))+
-      (!read.includes(d.id)?' '+tag('Unread','high'):'')+'<h3>'+e(d.camera_name||'Camera')+'</h3><p>'+fmt(d.at)+'</p>'+
+      (!read.includes(d.id)?' '+tag('Unread','high'):'')+'<h3>Tiger detected · '+e(d.camera_location||d.camera_name||'Camera')+'</h3><p>'+e(d.camera_type||d.camera_name||'Camera')+' · '+fmt(d.at)+'</p>'+
+      (d.level==='Entrance observation'?'<p>Gate status at detection: '+e(d.gate_state||'Unknown')+'</p>':'')+
+      '<p>'+e(responseGuidance(d))+'</p>'+
       (state.notification_meta?.[String(d.id)]?.note?'<p>'+e(state.notification_meta[String(d.id)].note)+'</p>':'')+'</div>'+
       '<div class="actions">'+btn('View','evidence','eye','btn',d.id)+btn('Edit note','edit-notification','settings','btn',d.id)+
       btn('Delete','delete-notification','x','danger',d.id)+
-      (ops()&&!d.acknowledged_at?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+
+      (ops()&&d.level==='Emergency zone'&&!d.acknowledged_at?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+
       (!read.includes(d.id)?btn('Mark read','read-one','check','btn',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No notifications.</div>')+'</section>';
 }
 function incidentsPage(){
@@ -229,6 +262,8 @@ function settingsPage(){
     '<form data-form="settings">'+field('Local model file path','model_path','text',state.settings?.model_path||'','placeholder="C:\\Models\\tiger.pt"')+
     field('Route association window (minutes)','zone_window_minutes','number',state.settings?.zone_window_minutes||'30','min="1" max="1440" step="1"')+
     field('Minimum detector confidence','confidence','number',state.settings?.confidence||'.55','min=".1" max=".99" step=".01"')+
+    field('Consecutive outside detections before alert','confirmation_frames','number',state.settings?.confirmation_frames||'1','min="1" max="5" step="1"')+
+    '<p class="muted">Higher values may reduce brief false detections and can delay or miss an alert.</p>'+
     field('Minimum reference similarity (0 disables filtering)','reference_min','number',state.settings?.reference_min||'0','min="0" max="1" step=".01"')+
     '<p class="muted">A higher reference threshold can reject real tigers. Validate it on your own footage before enabling.</p>'+
     (state.reference_error?'<div class="notice warn">Reference comparison unavailable. Check the local CLIP model files.</div>':'')+submit('Save settings')+'</form>'+
@@ -285,11 +320,14 @@ function mapView(){
     '<span class="map-label">'+(mapTiles&&pts.length?'© OpenStreetMap contributors':'Coordinate view · geographic positions')+'</span></div>';
 }
 function zoneFields(c={}){
-  let z=(c.zone||1)===1?1:2;
-  return select('Camera role','zone',[[1,'Home camera - quiet'],[2,'Outside camera - emergency']])
-    .replace('value="'+z+'"','value="'+z+'" selected')+
+  let types=['Forest Entrance Camera','Village Border Camera','Forest Checkpost Camera','Residential Area Camera','Highway Crossing Camera'];
+  let selected=c.camera_type||((c.zone||1)===1?'home':'outside');
+  return select('Camera location type','camera_type',[['home','Home camera - live view only'],['outside','Outside camera'],...types.map(t=>[t,t])])
+    .replace('value="'+selected+'"','value="'+selected+'" selected')+
+    select('Entrance gate status (set by operator)','gate_state',[['Unknown','Unknown'],['Open','Open'],['Closed','Closed']])
+      .replace('value="'+(c.gate_state||'Unknown')+'"','value="'+(c.gate_state||'Unknown')+'" selected')+
     '<div class="field"><label>Route name</label><input name="corridor" maxlength="100" required value="'+e(c.corridor||'')+'"></div>'+
-    '<p class="muted">Use one home camera per route. Give its outside cameras the same route name.</p>';
+    '<p class="muted">Forest entrances send location notifications. Border, checkpost, residential and highway cameras trigger emergency alerts.</p>';
 }
 function cameraTypes(){
   return state.user.role==='citizen'?[['browser','This browser webcam'],['rtsp','RTSP network camera']]:
@@ -312,7 +350,7 @@ function cameraDetail(id){
     tag(c.status,isLive(c)?'low':'high')+'</div><p class="muted" style="margin:10px 0">'+e(c.location)+' · '+e(c.source_type)+' · '+e(c.lat)+', '+e(c.lon)+'</p>'+
     '<p class="muted">'+e(cameraRole(c))+' · '+e(c.corridor||'No route assigned')+' · Owner: '+e(c.owner_name||'Operations')+'</p>' +
     '<div data-track-cid="'+id+'" style="margin-top:10px">'+liveTrackTags(c)+'</div>'+
-    (c.has_frame&&c.status!=='Live'?'<div class="notice warn" style="margin-top:10px">Preview is live. Tiger detection is unavailable. Configure and validate a tiger model in Settings.</div>':'')+
+    (c.has_frame&&(c.zone||1)!==1&&c.status!=='Live'?'<div class="notice warn" style="margin-top:10px">Preview is live. Tiger detection is unavailable. Configure and validate a tiger model in Settings.</div>':'')+
     '<p class="muted">Member sharing: '+(c.member_shared?'Enabled':'Off')+'</p>'+
     '<div class="actions">'+btn('Track history','tracks','route','btn',id)+
     (c.owner_id===state.user.id?btn(c.member_shared?'Stop member sharing':'Share with all members','toggle-member-sharing','users','btn',id):'')+'</div>'+
@@ -326,7 +364,8 @@ function cameraDetail(id){
 }
 function liveTrackTags(c){
   return (c.active_tracks||[]).length?'<div class="row">'+c.active_tracks.map(t=>
-    '<button class="'+(t.level==='Emergency zone'?'danger':'soft')+'" data-act="track-detail" data-id="'+c.id+'" data-track="'+e(t.id)+'">Tiger '+e(t.id.slice(0,6))+(t.level==='Emergency zone'?' - Emergency':'')+'</button>').join('')+'</div>':
+    '<button class="'+(t.level==='Emergency zone'?'danger':'soft')+'" data-act="track-detail" data-id="'+c.id+'" data-track="'+e(t.id)+'">Tiger '+e(t.id.slice(0,6))+
+      (Number.isFinite(t.confidence)?' · '+Math.round(t.confidence*100)+'%':'')+(t.direction?' · '+e(t.direction):'')+'</button>').join('')+'</div>':
     '<p class="muted">No active tiger tracks.</p>';
 }
 async function trackList(cid){
@@ -443,6 +482,7 @@ function refreshFrames(){
 async function refresh(force=false){
   let s=await api('state'),newSig=JSON.stringify({...s,time:null});
   let hadState=!!state;
+  let stateBeforeDetections=(state?.detections||[]).map(d=>d.id);
   let oldDetections=(state?.emergency_events||[]).map(d=>d.id);
   let oldAlerts=(state?.alerts||[]).map(a=>a.id);
   let changed=newSig!==sig;state=s;sig=newSig;syncEmergencyStream();updateEmergencyOverlay();
@@ -451,6 +491,11 @@ async function refresh(force=false){
   if(hadState&&s.emergency_events?.some(d=>!oldDetections.includes(d.id))){
     toast('Outside camera: tiger detected');checkSiren();
     if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe emergency',{body:'Tiger detected outside the home camera. Review the live camera.'})}catch(_){}}
+  }
+  if(hadState){
+    let previous=new Set((stateBeforeDetections||[]));
+    let entrance=(s.detections||[]).find(d=>d.level==='Entrance observation'&&!previous.has(d.id));
+    if(entrance)toast('Tiger observed at '+(entrance.camera_location||entrance.camera_name)+' · Gate: '+(entrance.gate_state||'Unknown'));
   }
   checkSiren();
   if(hadState&&s.user.role==='citizen'&&s.alerts?.some(a=>!oldAlerts.includes(a.id))){
@@ -532,7 +577,8 @@ async function connectBrowser(id,convert=false,device=''){
           let r=await api('cameras/'+id+'/browser-frame',{client,frame:canvas.toDataURL('image/jpeg',.78)});
           if(!m.first){
             m.first=true;
-            if(!r.detection_active)toast('Camera preview is live. Configure a tiger model for detection.',true);
+            if(r.view_only)toast('Home camera connected for live viewing');
+            else if(!r.detection_active)toast('Camera preview is live. Configure a tiger model for detection.',true);
           }
         }
       }catch(err){
@@ -564,8 +610,16 @@ window.addEventListener('pageshow',ev=>{if(ev.persisted)resumeBrowsers()});
 document.addEventListener('click',async ev=>{
   let el=ev.target.closest('button');if(!el){if(ev.target.classList.contains('back'))close();return}
   try{
-    if(el.dataset.nav){if(el.dataset.nav!=='Geographic map'){geo.editing=false;geo.draft=null}page=el.dataset.nav;close();render();window.scrollTo(0,0);return}
+    if(el.dataset.nav){if(el.dataset.nav!=='Geographic map'){geo.editing=false;geo.draft=null}page=el.dataset.nav;close();if(page==='Recordings'){recordingCamera='';await loadRecordings()}render();window.scrollTo(0,0);return}
     let a=el.dataset.act,id=+el.dataset.id;if(!a)return;
+    if(a==='refresh-recordings'||a==='older-recordings'){
+      await loadRecordings(a==='older-recordings');render();return;
+    }
+    if(a==='play-recording'){
+      let r=savedRecordings.find(x=>x.id===el.dataset.id);if(!r)return;
+      modal('Recorded video','<p>'+e(r.camera_name)+' · '+fmt(r.started*1000)+'</p>'+
+        '<video controls autoplay playsinline preload="metadata" style="width:100%;max-height:65vh;background:#111" src="/api/recordings/'+e(r.id)+'"></video>',true);return;
+    }
     if(a==='close'){close();return}
     if(a==='menu'){document.getElementById('side').classList.toggle('open');return}
     if(a==='profile'){
@@ -693,6 +747,10 @@ document.addEventListener('click',async ev=>{
 document.addEventListener('submit',async ev=>{
   let f=ev.target.closest('form[data-form]');if(!f)return;ev.preventDefault();
   let b=Object.fromEntries(new FormData(f)),kind=f.dataset.form,id=+f.dataset.id;
+  if(kind==='camera'||kind==='edit-camera'){
+    b.zone=b.camera_type==='home'?1:2;
+    if(b.camera_type==='home'||b.camera_type==='outside')b.camera_type='';
+  }
   let button=f.querySelector('[type=submit]');if(button)button.disabled=true;
   try{
     if(kind==='setup'||kind==='login'){await api(kind,b);page='Overview';sig='';await refresh(true);resumeBrowsers();return}
@@ -733,6 +791,12 @@ document.addEventListener('submit',async ev=>{
   }catch(err){toast(err.message,true)}finally{if(button)button.disabled=false}
 });
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape')close()});
+document.addEventListener('change',async ev=>{
+  if(ev.target.id==='f-recording-camera'){
+    recordingCamera=ev.target.value;
+    try{await loadRecordings();render()}catch(err){toast(err.message,true)}
+  }
+});
 document.addEventListener('input',ev=>{
   if(ev.target.name==='area'){
     let box=document.getElementById('warning-radius');
