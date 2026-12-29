@@ -80,7 +80,7 @@ function emergencyBanner(){
   let d=pendingEmergencies()[0];if(!d)return '';
   return '<div class="emergency-banner" role="alert"><div><b>Tiger detected outside home area</b><p>'+
     e(d.camera_name||'Camera')+' · '+e(d.corridor||'Route')+' · '+fmt(d.at)+'</p></div><div class="actions">'+
-    btn('View capture','evidence','eye','btn',d.id)+btn('Acknowledge','ack-emergency','check','primary',d.id)+'</div></div>';
+    btn('View capture','evidence','eye','btn',d.id)+(ops()?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+'</div></div>';
 }
 function toast(s,err=false){let t=document.getElementById('toast');t.textContent=s;t.className='show'+(err?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className='',3500)}
 async function api(path,b){
@@ -196,7 +196,7 @@ function notificationsPage(){
       (state.notification_meta?.[String(d.id)]?.note?'<p>'+e(state.notification_meta[String(d.id)].note)+'</p>':'')+'</div>'+
       '<div class="actions">'+btn('View','evidence','eye','btn',d.id)+btn('Edit note','edit-notification','settings','btn',d.id)+
       btn('Delete','delete-notification','x','danger',d.id)+
-      (!d.acknowledged_at?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+
+      (ops()&&!d.acknowledged_at?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+
       (!read.includes(d.id)?btn('Mark read','read-one','check','btn',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No notifications.</div>')+'</section>';
 }
 function incidentsPage(){
@@ -236,8 +236,8 @@ function settingsPage(){
 }
 function usersPage(){
   return head('Users','Manage access to the live workspace.',btn('Create user','add-user'))+
-    '<section class="panel table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th></tr></thead><tbody>'+
-    (state.users||[]).map(u=>'<tr><td>'+e(u.name)+'</td><td>'+e(u.email)+'</td><td>'+tag(u.role)+'</td></tr>').join('')+'</tbody></table></section>';
+    '<section class="panel table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Actions</th></tr></thead><tbody>'+
+    (state.users||[]).map(u=>'<tr><td>'+e(u.name)+'</td><td>'+e(u.email)+'</td><td>'+tag(u.role)+'</td><td>'+btn('Reset password','reset-user-password','key','btn',u.id)+(u.id!==state.user.id?btn('Remove user','remove-user','x','danger',u.id):'')+'</td></tr>').join('')+'</tbody></table></section>';
 }
 function auditPage(){
   return head('Audit log','Recorded system and operator actions.')+'<section class="panel table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th></tr></thead><tbody>'+
@@ -303,7 +303,7 @@ function cameraForm(){
     '<div class="columns">'+field('Latitude','lat','number','','step="any" min="-85" max="85"')+
     field('Longitude','lon','number','','step="any" min="-180" max="180"')+'</div>'+
     '<div class="actions">'+btn('Use device GPS','gps','pin','btn')+'</div>' +
-    zoneFields()+(state.user.role==='citizen'?'<label class="check"><input type="checkbox" name="share_consent" required>I agree to share this live feed, location and captures with authorized operators.</label>':'')+submit('Add source')+'</form>');
+    zoneFields()+'<label class="check"><input type="checkbox" name="member_share_consent">Share live view, camera location and captures with all signed-in members</label>'+(state.user.role==='citizen'?'<label class="check"><input type="checkbox" name="share_consent" required>I agree to share this live feed, location and captures with authorized operators.</label>':'')+submit('Add source')+'</form>');
 }
 function cameraDetail(id){
   let c=(state.cameras||[]).find(x=>x.id===id);if(!c)return;
@@ -313,7 +313,9 @@ function cameraDetail(id){
     '<p class="muted">'+e(cameraRole(c))+' · '+e(c.corridor||'No route assigned')+' · Owner: '+e(c.owner_name||'Operations')+'</p>' +
     '<div data-track-cid="'+id+'" style="margin-top:10px">'+liveTrackTags(c)+'</div>'+
     (c.has_frame&&c.status!=='Live'?'<div class="notice warn" style="margin-top:10px">Preview is live. Tiger detection is unavailable. Configure and validate a tiger model in Settings.</div>':'')+
-    '<div class="actions">'+btn('Track history','tracks','route','btn',id)+'</div>'+
+    '<p class="muted">Member sharing: '+(c.member_shared?'Enabled':'Off')+'</p>'+
+    '<div class="actions">'+btn('Track history','tracks','route','btn',id)+
+    (c.owner_id===state.user.id?btn(c.member_shared?'Stop member sharing':'Share with all members','toggle-member-sharing','users','btn',id):'')+'</div>'+
     (canManageCamera(c)?'<div class="actions">'+
       (c.source_type==='webcam'?btn('Use this browser camera','convert-browser','camera','primary',id):'')+
       (c.source_type==='browser'&&canStreamCamera(c)&&!browserStreams.has(id)?btn('Connect browser camera','connect-browser','camera','primary',id):'')+
@@ -464,6 +466,7 @@ function authPage(setup){
     '<h1>'+(setup?'Create administrator':'Sign in')+'</h1><p class="muted">'+(setup?'Create the first local administrator account.':'Access your live operations workspace.')+'</p>'+
     '<form data-form="'+(setup?'setup':'login')+'">'+(setup?field('Full name','name'):'')+field('Email','email','email')+
     field(setup?'Password (12 characters minimum)':'Password','password','password','',setup?'minlength="12"':'')+submit(setup?'Create account':'Sign in')+'</form>'+
+    (!setup?'<p class="muted">Use the same WildlifeSafe server address as your administrator. Accounts on another computer or server do not carry over.</p>':'')+
     (!setup&&registrationAvailable?'<div class="actions">'+btn('Citizen registration','register','plus','btn')+'</div>':'')+'</div></section></div>';
 }
 function registrationPage(){
@@ -568,6 +571,31 @@ document.addEventListener('click',async ev=>{
     if(a==='profile'){
       modal('Account','<p><b>'+e(state.user.name)+'</b></p><p class="muted">'+e(state.user.email)+' · '+e(state.user.role)+'</p>'+
         '<div class="actions">'+btn('Set home area','home-area','pin','btn')+btn('Enable notifications','notifications','bell','btn')+btn('Sign out','logout','logout','btn')+'</div>');return;
+    }
+    if(a==='remove-user'){
+      let u=(state.users||[]).find(x=>x.id===id);if(!u)return;
+      modal('Remove user','<p>Remove '+e(u.email)+'? Their sessions will end and their cameras will be archived. Historical records will remain.</p>'+
+        '<div class="actions">'+btn('Cancel','close','x','btn')+btn('Confirm removal','confirm-remove-user','x','danger',id)+'</div>');return;
+    }
+    if(a==='confirm-remove-user'){
+      await api('users/'+id+'/remove',{confirmed:true});close();await refresh(true);toast('User removed');return;
+    }
+    if(a==='toggle-member-sharing'){
+      let c=(state.cameras||[]).find(x=>x.id===id);if(!c)return;
+      if(c.member_shared){await api('cameras/'+id+'/member-sharing',{enabled:false});close();await refresh(true);toast('Member sharing stopped');return}
+      modal('Share camera with members','<p>All signed-in members will be able to view this camera, its location and captures.</p>'+
+        '<div class="actions">'+btn('Cancel','close','x','btn')+btn('Confirm sharing','confirm-member-sharing','check','primary',id)+'</div>');return;
+    }
+    if(a==='confirm-member-sharing'){
+      await api('cameras/'+id+'/member-sharing',{enabled:true});close();await refresh(true);toast('Camera shared with members');return;
+    }
+    if(a==='reset-user-password'){
+      let u=(state.users||[]).find(x=>x.id===id);if(!u)return;
+      modal('Reset password','<p>Set a new password for '+e(u.email)+'. Other sessions for this account will be signed out.</p>'+
+        '<form data-form="reset-user-password" data-id="'+id+'">'+
+        field('New password (12 characters minimum)','password','password','','minlength="12" maxlength="256" autocomplete="new-password"')+
+        field('Confirm new password','confirm_password','password','','minlength="12" maxlength="256" autocomplete="new-password"')+
+        submit('Reset password')+'</form>');return;
     }
     if(a==='register'){registrationPage();return}
     if(a==='back-login'){verifyToken='';history.replaceState({},'',location.pathname);await boot();return}
@@ -682,7 +710,7 @@ document.addEventListener('submit',async ev=>{
     else if(kind==='settings')await api('settings',b);
     else if(kind==='home-area')await api('home-area',{...b,consent:!!b.consent});
     else if(kind==='camera'){
-      let r=await api('cameras',{...b,share_consent:!!b.share_consent});close();await refresh(true);
+      let r=await api('cameras',{...b,share_consent:!!b.share_consent,member_share_consent:!!b.member_share_consent});close();await refresh(true);
       if(b.source_type==='browser'){
         if(browserStreams.size)await chooseDevice(r.id);
         else await connectBrowser(r.id);
@@ -694,6 +722,7 @@ document.addEventListener('submit',async ev=>{
     else if(kind==='choose-device'){stopBrowser(id);await connectBrowser(id,false,b.device);return}
     else if(kind==='boundary')await api('cameras/'+id+'/boundary',b);
     else if(kind==='user')await api('users',b);
+    else if(kind==='reset-user-password')await api('users/'+id+'/reset-password',b);
     else if(kind==='sighting'){await api('sightings',b);page=ops()?'Sightings':'My sightings'}
     else if(kind==='assign')await api('incidents/'+id+'/assign',{uid:+b.uid});
     else if(kind==='warn')await api('incidents/'+id+'/warning',{...b,approved:!!b.approved});

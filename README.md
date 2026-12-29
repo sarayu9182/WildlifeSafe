@@ -162,7 +162,7 @@ Tests use a temporary database and do not require cameras or model weights.
 
 ## Shared camera network
 
-All members must sign in to the same WildlifeSafe server. An administrator sees registered accounts, camera owners, live feeds and emergency events in Camera network and Overview. Members see and manage their own cameras and captures. Adding a camera requires consent to share its live feed, location and captures with authorized operators.
+All members must sign in to the same WildlifeSafe server. An administrator sees registered accounts, camera owners, live feeds and emergency events in Camera network and Overview. Members manage their own cameras and can view cameras that other members have explicitly shared. Adding a camera requires consent to share its live feed, location and captures with authorized operators.
 
 Members can add a browser webcam or an RTSP camera. Browser webcams require the member to grant camera access and keep the connected tab open. RTSP submissions wait for an administrator to review the redacted stream address and approve the connection. The server must be able to reach the camera. Administrators can edit or archive cameras and assign the home/outside roles and route names. Use the same route name to connect cameras across members. Camera owners can also manage their own sources.
 
@@ -175,3 +175,13 @@ start-https.bat "C:\Certificates\server.pem" "C:\Certificates\server-key.pem"
 Clients open https://SERVER-HOSTNAME:8443/ and register or sign in. Restrict firewall access to authorized users. Configure SMTP and WS_REQUIRE_EMAIL_VERIFICATION=1 for verified citizen registration. Browser camera access requires trusted HTTPS or localhost.
 
 Live detection, route associations and emergency notifications run on the shared server. Capacity depends on the server hardware and number of streams. Cross-camera links remain estimates. Test camera connectivity, audio and detection on the actual network before operational use.
+
+
+## Sharing cameras between laptops
+
+1. Run one shared HTTPS server as described above. Both laptops must open the same server address and sign in with their own accounts.
+2. Each person opens Camera network and adds their camera with its own location and GPS coordinates. Select “Share live view, camera location and captures with all signed-in members” when adding it.
+3. For an existing camera, its owner opens Camera details and selects “Share with all members”, then confirms. Other members can view shared feeds and captures. Only the owner and authorized administrators can manage the source.
+4. For browser webcams, allow camera access on the laptop hosting that webcam and keep its connected tab open. The server receives the frames and runs detection. RTSP cameras require administrator approval and network access from the server.
+
+Administrators can remove accounts under Users. Removal ends sessions and archives the account’s cameras. Historical evidence and audit records remain. An administrator cannot remove their own account.

@@ -90,7 +90,8 @@ def init():
         CREATE INDEX IF NOT EXISTS idx_detection_track ON detections(camera_id,track);
         """)
         for table, additions in {
-            "cameras":{"archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
+            "users":{"disabled":"INTEGER DEFAULT 0"},
+            "cameras":{"member_shared":"INTEGER DEFAULT 0","archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
             "sightings":{"archived":"INTEGER DEFAULT 0"},
             "detections":{"reference_similarity":"REAL","archived":"INTEGER DEFAULT 0","notes":"TEXT DEFAULT ''"},
         }.items():
@@ -155,7 +156,7 @@ def stop_cameras():
 def identity(request):
     token=request.cookies.get("ws_session","")
     with db() as c:
-        u=c.execute("SELECT u.id,u.name,u.email,u.role,u.lat,u.lon FROM users u JOIN sessions s ON s.uid=u.id WHERE s.token=? AND s.expires>?",(token,time.time())).fetchone()
+        u=c.execute("SELECT u.id,u.name,u.email,u.role,u.lat,u.lon FROM users u JOIN sessions s ON s.uid=u.id WHERE s.token=? AND s.expires>? AND u.disabled=0",(token,time.time())).fetchone()
     if not u: raise HTTPException(401,"Sign in to continue")
     return dict(u)
 def allow(u,roles):
@@ -207,7 +208,7 @@ def setup(request:Request,response:Response,b:dict):
 def login(response:Response,b:dict):
     email=email_field(b)
     with db() as c:
-        u=c.execute("SELECT * FROM users WHERE email=?",(email,)).fetchone()
+        u=c.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
         if u and u["locked"]>time.time(): raise HTTPException(429,"Account temporarily locked")
         if not u or not valid_password(str(b.get("password","")),u["hash"]):
             if u:
@@ -277,7 +278,8 @@ def camera_permission(u,cam,write=False):
     if not cam or (cam["archived"] and write): raise HTTPException(404,"Camera not found")
     if u["role"]=="administrator": return
     if not write and u["role"] in OPS and cam["shared"]: return
-    if u["role"]=="citizen" and cam["owner_id"]==u["id"]: return
+    if cam["owner_id"]==u["id"]: return
+    if not write and u["role"]=="citizen" and cam["member_shared"] and cam["approved"] and cam["shared"] and not cam["archived"]: return
     raise HTTPException(403,"Camera access denied")
 
 def get_camera(c,cid):
@@ -285,7 +287,7 @@ def get_camera(c,cid):
 
 def camera_scope(u,alias="c"):
     if u["role"] in OPS: return f"({alias}.shared=1 OR {alias}.owner_id=?)",(u["id"],)
-    if u["role"]=="citizen": return f"{alias}.owner_id=?",(u["id"],)
+    if u["role"]=="citizen": return f"({alias}.owner_id=? OR ({alias}.member_shared=1 AND {alias}.approved=1 AND {alias}.shared=1 AND {alias}.archived=0))",(u["id"],)
     raise HTTPException(403,"Camera access denied")
 
 def detection_permission(c,u,did):
@@ -304,7 +306,7 @@ def network_state(c,u,result):
         cam["active_tracks"]=[{"id":t["id"],"level":t["level"]} for t in monitor.tracking(cam["id"])] if cam["approved"] else []
         cam.pop("source",None)
     result["cameras"]=cams
-    accounts=c.execute("SELECT COUNT(*) FROM users").fetchone()[0] if u["role"] in OPS else 1
+    accounts=c.execute("SELECT COUNT(*) FROM users WHERE disabled=0").fetchone()[0] if u["role"] in OPS else 1
     result["network_summary"]={"cameras":len(cams),"members":len({x["owner_id"] for x in cams if x["owner_id"] is not None}),
                                "registered_accounts":accounts,"live":sum(x["has_frame"] for x in cams)}
     ds=""" FROM detections d JOIN cameras c ON c.id=d.camera_id
@@ -318,7 +320,9 @@ def network_state(c,u,result):
          FROM zone_observations b JOIN zone_observations a ON a.detection_id=b.previous_id
          JOIN cameras ca ON ca.id=a.camera_id JOIN cameras cb ON cb.id=b.camera_id
          WHERE b.observed_at>=? """
-    if u["role"] not in OPS: links+=" AND ca.owner_id=? AND cb.owner_id=?";linkargs=(time.time()-86400,u["id"],u["id"])
+    if u["role"] not in OPS:
+        links+=" AND (ca.owner_id=? OR (ca.member_shared=1 AND ca.approved=1 AND ca.shared=1)) AND (cb.owner_id=? OR (cb.member_shared=1 AND cb.approved=1 AND cb.shared=1))"
+        linkargs=(time.time()-86400,u["id"],u["id"])
     else: links+=" AND ca.shared=1 AND cb.shared=1";linkargs=(time.time()-86400,)
     result["zone_links"]=query(c,links+" ORDER BY b.observed_at DESC LIMIT 150",linkargs)
     result["notification_meta"]={str(r["detection_id"]):dict(r) for r in c.execute("SELECT detection_id,note,hidden FROM notification_meta WHERE uid=?",(u["id"],))}
@@ -335,7 +339,7 @@ def state(request:Request):
             result["sightings"]=query(c,"SELECT * FROM sightings WHERE archived=0 ORDER BY id DESC LIMIT 100")
             result["alerts"]=query(c,"SELECT * FROM alerts ORDER BY id DESC LIMIT 100")
             result["tasks"]=query(c,"SELECT t.*,u.name FROM tasks t JOIN users u ON u.id=t.uid ORDER BY t.id DESC")
-            result["responders"]=query(c,"SELECT id,name FROM users WHERE role='field responder'")
+            result["responders"]=query(c,"SELECT id,name FROM users WHERE role='field responder' AND disabled=0")
         elif u["role"]=="field responder":
             result["tasks"]=query(c,"SELECT * FROM tasks WHERE uid=? ORDER BY id DESC",(u["id"],))
             result["incidents"]=query(c,"SELECT * FROM incidents WHERE id IN (SELECT incident_id FROM tasks WHERE uid=?)",(u["id"],))
@@ -350,7 +354,7 @@ def state(request:Request):
         if u["role"]=="administrator":
             result["reference_error"]=monitor.reference.error
             result["settings"]={k:v for k,v in config().items() if k in ("model_path","confidence","reference_min","zone_window_minutes")}
-            result["users"]=query(c,"SELECT id,name,email,role FROM users")
+            result["users"]=query(c,"SELECT id,name,email,role FROM users WHERE disabled=0")
             result["audit"]=query(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 100")
     return result
 
@@ -511,6 +515,8 @@ def add_camera(request:Request,b:dict):
         check_home_camera(c,zone,corridor)
         cid=c.execute("""INSERT INTO cameras(name,location,source_type,source,lat,lon,line,zone,corridor,enabled,owner_id,approved,shared)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)""",(name,loc,typ,src,lat,lon,line,zone,corridor,approved,u["id"],approved)).lastrowid
+        if b.get("member_share_consent") is True:
+            c.execute("UPDATE cameras SET member_shared=1 WHERE id=?",(cid,))
         audit(c,u["name"],"Added camera "+name)
         cam=dict(c.execute("SELECT * FROM cameras WHERE id=?",(cid,)).fetchone())
     if approved: monitor.start(cam)
@@ -686,6 +692,53 @@ def create_user(request:Request,b:dict):
             audit(c,u["name"],"Created user "+email)
     except sqlite3.IntegrityError: raise HTTPException(409,"Email already exists")
     return {"ok":True}
+@app.post("/api/users/{uid}/remove")
+def remove_user(uid:int,request:Request,b:dict):
+    u=identity(request);allow(u,("administrator",))
+    if uid==u["id"]: raise HTTPException(400,"You cannot remove your own account")
+    if b.get("confirmed") is not True: raise HTTPException(400,"Confirm account removal")
+    with db() as c:
+        target=c.execute("SELECT id FROM users WHERE id=? AND disabled=0",(uid,)).fetchone()
+        if not target: raise HTTPException(404,"Account not found")
+        cameras=[r[0] for r in c.execute("SELECT id FROM cameras WHERE owner_id=? AND archived=0",(uid,))]
+        c.execute("UPDATE cameras SET archived=1,enabled=0,member_shared=0 WHERE owner_id=?",(uid,))
+        c.execute("DELETE FROM sessions WHERE uid=?",(uid,))
+        c.execute("UPDATE users SET disabled=1,name=?,email=?,hash=?,lat=NULL,lon=NULL,locked=0,failures=0 WHERE id=?",
+                  ("Removed user "+str(uid),"removed-"+secrets.token_hex(16)+"@invalid.local",hash_password(secrets.token_urlsafe(48)),uid))
+        audit(c,u["name"],"Removed account "+str(uid))
+    for cid in cameras: monitor.stop(cid)
+    return {"ok":True}
+
+@app.post("/api/cameras/{cid}/member-sharing")
+def member_sharing(cid:int,request:Request,b:dict):
+    u=identity(request)
+    if not isinstance(b.get("enabled"),bool): raise HTTPException(400,"Choose a sharing setting")
+    with db() as c:
+        cam=get_camera(c,cid)
+        if not cam or cam["archived"]: raise HTTPException(404,"Camera not found")
+        if cam["owner_id"]!=u["id"] and not (u["role"]=="administrator" and not b["enabled"]):
+            raise HTTPException(403,"Only the owner can enable member sharing")
+        c.execute("UPDATE cameras SET member_shared=? WHERE id=?",(int(b["enabled"]),cid))
+        audit(c,u["name"],"Changed member sharing for camera "+str(cid))
+    return {"ok":True}
+
+@app.post("/api/users/{uid}/reset-password")
+def reset_user_password(uid:int,request:Request,b:dict):
+    u=identity(request);allow(u,("administrator",))
+    if b.get("password")!=b.get("confirm_password"):
+        raise HTTPException(400,"Passwords do not match")
+    pw=new_password(b)
+    with db() as c:
+        target=c.execute("SELECT id,email FROM users WHERE id=? AND disabled=0",(uid,)).fetchone()
+        if not target: raise HTTPException(404,"Account not found")
+        c.execute("UPDATE users SET hash=?,failures=0,locked=0 WHERE id=?",(pw,uid))
+        if uid==u["id"]:
+            c.execute("DELETE FROM sessions WHERE uid=? AND token<>?",(uid,request.cookies.get("ws_session","")))
+        else:
+            c.execute("DELETE FROM sessions WHERE uid=?",(uid,))
+        audit(c,u["name"],"Reset password for "+target["email"])
+    return {"ok":True}
+
 @app.post("/api/incidents/{iid}/assign")
 def assign(iid:int,request:Request,b:dict):
     u=identity(request);allow(u,AUTH)
@@ -874,7 +927,7 @@ async def emergency_stream(request:Request):
 
 @app.post("/api/emergencies/{did}/acknowledge")
 def acknowledge_emergency(did:int,request:Request):
-    u=identity(request)
+    u=identity(request);allow(u,OPS)
     with db() as c:
         d=detection_permission(c,u,did)
         if d["level"]!="Emergency zone" or d["archived"]:

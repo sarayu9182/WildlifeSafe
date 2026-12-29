@@ -82,6 +82,16 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.run_api("/api/register",data)[0],409)
         self.assertEqual(self.run_api("/api/users",{"name":"Test Citizen","email":"citizen@example.org","password":"Another-test-password","role":"citizen"},admin)[0],200)
         _,_,citizen=self.run_api("/api/login",{"email":"citizen@example.org","password":"Another-test-password"})
+        with db() as c:
+            uid=c.execute("SELECT id FROM users WHERE email=?",("citizen@example.org",)).fetchone()[0]
+        reset=f"/api/users/{uid}/reset-password"
+        self.assertEqual(self.run_api(reset,{"password":"A-new-test-password","confirm_password":"A-new-test-password"},citizen)[0],403)
+        self.assertEqual(self.run_api(reset,{"password":"A-new-test-password","confirm_password":"Mismatch"},admin)[0],400)
+        self.assertEqual(self.run_api(reset,{"password":"A-new-test-password","confirm_password":"A-new-test-password"},admin)[0],200)
+        self.assertEqual(self.run_api("/api/state",None,citizen)[0],401)
+        self.assertEqual(self.run_api("/api/login",{"email":"citizen@example.org","password":"Another-test-password"})[0],401)
+        status,_,citizen=self.run_api("/api/login",{"email":" CITIZEN@example.org ","password":"A-new-test-password"})
+        self.assertEqual(status,200)
         self.assertEqual(self.run_api("/api/cameras",{},citizen)[0],400)
         self.assertEqual(self.run_api("/api/sightings",{"lat":12,"lon":80,"description":"Test observation"},citizen)[0],200)
         self.assertEqual(self.run_api("/api/sightings/1/edit",{"lat":13,"lon":81,"description":"Updated observation"},citizen)[0],200)
@@ -177,5 +187,30 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(self.run_api(f'/api/cameras/{rtsp["id"]}/approve',{},admin)[0],200)
             start.assert_called_once()
 
+        # Sharing is explicit and grants read-only access across member accounts.
+        share=f"/api/cameras/{cid}/member-sharing"
+        self.assertEqual(self.run_api(share,{"enabled":True},other)[0],403)
+        self.assertEqual(self.run_api(share,{"enabled":True},member)[0],200)
+        _,shared,_=self.run_api("/api/state",None,other)
+        self.assertIn(cid,[c["id"] for c in shared["cameras"]])
+        self.assertIn(member_event,[d["id"] for d in shared["emergency_events"]])
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/control",{"enabled":True},other)[0],403)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/control",{"enabled":True},member)[0],200)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/browser-frame",payload,member)[0],200)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/frame",None,other)[0],200)
+        self.assertEqual(self.run_api(share,{"enabled":False},member)[0],200)
+        self.assertEqual(self.run_api(f"/api/cameras/{cid}/frame",None,other)[0],403)
+        with db() as c:
+            member_id=c.execute("SELECT id FROM users WHERE email=?",("person1@example.org",)).fetchone()[0]
+            admin_id=c.execute("SELECT id FROM users WHERE email=?",("admin@example.org",)).fetchone()[0]
+        self.assertEqual(self.run_api(f"/api/users/{member_id}/remove",{"confirmed":True},other)[0],403)
+        self.assertEqual(self.run_api(f"/api/users/{admin_id}/remove",{"confirmed":True},admin)[0],400)
+        self.assertEqual(self.run_api(f"/api/users/{member_id}/remove",{"confirmed":True},admin)[0],200)
+        self.assertEqual(self.run_api("/api/state",None,member)[0],401)
+        _,after,_=self.run_api("/api/state",None,admin)
+        self.assertNotIn(member_id,[u["id"] for u in after["users"]])
+        self.assertNotIn(cid,[c["id"] for c in after["cameras"]])
+
 
 if __name__=="__main__": unittest.main()
+
