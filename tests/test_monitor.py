@@ -31,18 +31,18 @@ class MonitorTests(unittest.TestCase):
         mon.reference.score=lambda *args:None
         mon.tiger_ids=[0]
         buf=BytesIO();Image.new("RGB",(100,100)).save(buf,format="JPEG")
-        cam={"id":1,"source_type":"browser","line":.55}
+        cam={"id":1,"source_type":"browser","line":.55,"zone":2}
         with patch.dict(sys.modules,{"cv2":cv}), patch("monitor.time.monotonic",side_effect=lambda:clock[0]):
             mon.start(cam)
             for _ in range(3):
                 result=mon.browser_frame(cam,buf.getvalue(),"browser-client-123456")
         self.assertTrue(result["detection_active"])
-        self.assertEqual(events,["Home observation"])
+        self.assertEqual(events,["Emergency zone"])
         self.assertEqual(mon.status[1],"Live")
         mon.stop(1)
         self.assertIsNone(mon.latest(1)[0])
 
-    def test_reference_filter(self):
+    def test_emergency_does_not_wait_for_reference_comparison(self):
         class Model:
             def predict(self,*args,**kwargs):
                 box=SimpleNamespace(xyxy=[np.array([10,10,30,30])],conf=np.array([.9]))
@@ -53,13 +53,9 @@ class MonitorTests(unittest.TestCase):
         mon.reference.score=lambda *a:.4
         tracks={}
         for n in range(1,4):
-            tracks,_=mon.process_frame({"id":1,"line":.55},np.zeros((100,100,3),dtype=np.uint8),Model(),tracks,n)
-        self.assertEqual(events,[])
-        mon.reference.score=lambda *a:.9
-        for tr in tracks.values(): tr.pop("reference_at",None)
-        tracks,_=mon.process_frame({"id":1,"line":.55},np.zeros((100,100,3),dtype=np.uint8),Model(),tracks,4)
+            tracks,_=mon.process_frame({"id":1,"zone":2},np.zeros((100,100,3),dtype=np.uint8),Model(),tracks,n)
         self.assertEqual(len(events),1)
-        self.assertEqual(events[0][-1],.9)
+        self.assertIsNone(events[0][-1])
 
     def test_home_is_quiet_and_other_cameras_alert_immediately(self):
         class Model:
@@ -73,10 +69,10 @@ class MonitorTests(unittest.TestCase):
         tracks={}
         for n in range(1,4):
             tracks,_=mon.process_frame({"id":1,"zone":1},frame.copy(),Model(),tracks,n)
-        self.assertEqual(events,[(1,"Home observation")])
+        self.assertEqual(events,[])
         for camera,zone in ((2,2),(3,3),(4,4)):
             outside,_=mon.process_frame({"id":camera,"zone":zone},frame.copy(),Model(),{},1)
             mon.process_frame({"id":camera,"zone":zone},frame.copy(),Model(),outside,2)
-        self.assertEqual(events[1:],[(2,"Emergency zone"),(3,"Emergency zone"),(4,"Emergency zone")])
+        self.assertEqual(events,[(2,"Emergency zone"),(3,"Emergency zone"),(4,"Emergency zone")])
 
 if __name__=="__main__": unittest.main()

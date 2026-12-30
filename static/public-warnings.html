@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WildlifeSafe Public Warnings</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#f1f5ef;color:#19382e;font:16px/1.55 system-ui,sans-serif}
+    header{background:#153a30;color:white;padding:24px max(20px,calc((100vw - 900px)/2))}
+    main{max-width:940px;margin:auto;padding:28px 20px}h1,h2,p{margin:0 0 12px}
+    .brand{font-weight:700;letter-spacing:.12em;font-size:13px;color:#bdddab}
+    article{background:white;border:1px solid #d9e3d7;border-left:5px solid #b74524;border-radius:12px;padding:20px;margin:16px 0}
+    .label{color:#a43b22;font-weight:700;font-size:13px;text-transform:uppercase}
+    .muted{color:#52675d;font-size:14px}a{color:#225a44}
+  </style>
+</head>
+<body>
+  <header><p class="brand">WILDLIFESAFE</p><h1>Public wildlife warnings</h1><p>Current safety messages from authorized operators</p></header>
+  <main><label for="area">Select your area</label>
+    <select id="area" style="display:block;padding:10px;margin:8px 0 16px;min-width:240px"><option value="">Choose a location</option></select>
+    <p id="status" class="muted" role="status">Checking for warnings…</p>
+    <section id="warnings" aria-live="polite"></section>
+    <p class="muted">Follow local authority guidance. A warning ending does not confirm that an area is safe.</p>
+    <p><a href="/prediction-public">Public safety map and sighting reports</a></p>
+  </main>
+  <script>
+    async function refreshWarnings(){
+      const status=document.getElementById('status'),list=document.getElementById('warnings');
+      try{
+        const select=document.getElementById('area'),area=select.value;
+        const suffix='?area='+encodeURIComponent(area);
+        const responses=await Promise.all([fetch('/api/public-warnings'+suffix,{cache:'no-store'}),
+          fetch('/api/public/prediction-warnings'+suffix,{cache:'no-store'})]);
+        if(responses.some(r=>!r.ok))throw Error('Unavailable');
+        const [camera,prediction]=await Promise.all(responses.map(r=>r.json()));
+        const areas=[...new Set([...(camera.areas||[]),...(prediction.areas||[])])].sort();
+        select.replaceChildren(new Option('Choose a location',''),...areas.map(a=>new Option(a,a)));
+        if(area&&!areas.includes(area))select.add(new Option(area,area));
+        select.value=area;
+        const data={warnings:[...camera.warnings,...prediction.warnings.map(w=>({...w,at:w.issued,expires_at:w.expires}))]};
+        list.replaceChildren();
+        for(const w of data.warnings){
+          const card=document.createElement('article');
+          for(const [tag,cls,txt] of [
+            ['p','label','Public warning'],['h2','',w.area],['p','',w.message],
+            ['p','muted','Issued '+new Date(w.at).toLocaleString()+' · Until '+new Date(w.expires_at*1000).toLocaleString()]
+          ]){
+            const el=document.createElement(tag);el.className=cls;el.textContent=txt;card.appendChild(el);
+          }
+          list.appendChild(card);
+        }
+        status.textContent=area?(data.warnings.length?data.warnings.length+' active warning(s) for '+area:'No active warnings for '+area):'Choose your area to view its warnings.';
+      }catch(_){status.textContent='Unable to refresh warnings. Check your connection.'}
+    }
+    document.getElementById('area').addEventListener('change',refreshWarnings);
+    refreshWarnings();setInterval(refreshWarnings,10000);
+  </script>
+</body>
+</html>

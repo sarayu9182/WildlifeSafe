@@ -26,9 +26,9 @@ let state=null,page='Overview',sig='',dialog=false,authMode='login',mapTiles=fal
 const browserStreams=new Map();
 const isLive=c=>!!c.has_frame;
 const ops=()=>['administrator','zoo staff','forest authority'].includes(state?.user.role);
-const network=()=>ops()||state?.user.role==='citizen';
+const network=()=>!!state?.user;
 let savedRecordings=[],recordingCamera='',recordingBefore=null;
-const canManageCamera=c=>admin()||(state?.user.role==='citizen'&&c.owner_id===state.user.id);
+const canManageCamera=c=>admin()||c.owner_id===state?.user.id;
 const canStreamCamera=c=>c.owner_id===state?.user.id||(admin()&&c.owner_id==null);
 const admin=()=>state?.user.role==='administrator';
 const auth=()=>['administrator','forest authority'].includes(state?.user.role);
@@ -81,7 +81,7 @@ function emergencyBanner(){
   let d=pendingEmergencies()[0];if(!d)return '';
   return '<div class="emergency-banner" role="alert"><div><b>Tiger detected outside home area</b><p>'+
     e(d.camera_name||'Camera')+' · '+e(d.corridor||'Route')+' · '+fmt(d.at)+'</p></div><div class="actions">'+
-    btn('View capture','evidence','eye','btn',d.id)+(ops()?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+'</div></div>';
+    btn('View capture','evidence','eye','btn',d.id)+(ops()?btn('Acknowledge & warn','ack-emergency','check','primary',d.id):'')+'</div></div>';
 }
 function toast(s,err=false){let t=document.getElementById('toast');t.textContent=s;t.className='show'+(err?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className='',3500)}
 async function api(path,b){
@@ -96,14 +96,16 @@ function modal(title,body,wide=false){
 }
 function close(){dialog=false;document.getElementById('dialogs').innerHTML=''}
 function nav(){
-  let items=ops()?[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Incidents','alert'],['Sightings','pin'],['Warnings','bell'],['Response teams','users']]:
-    state.user.role==='field responder'?[['Overview','grid'],['My tasks','users'],['Report sighting','pin']]:[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Report sighting','pin'],['My sightings','pin'],['Warnings','bell']];
+  let items=ops()?[['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Incidents','alert'],['Sightings','pin'],['Warnings','bell']]:
+    [['Overview','grid'],['Camera network','camera'],['Geographic map','map'],['Detection log','eye'],['Notifications','bell'],['Report sighting','pin'],['My sightings','pin'],['Warnings','bell']];
   if(network())items.splice(2,0,['Recordings','file']);
+  if(['administrator','forest authority','zoo staff'].includes(state.user.role))items.splice(4,0,['Predicted location','target']);
   return '<div class="nav-label">Operations</div><div class="nav">'+items.map(([n,i])=>'<button data-nav="'+n+'" class="'+(page===n?'active':'')+'">'+ic(i)+e(n)+'</button>').join('')+'</div>'+
   (admin()?'<div class="nav-label">Management</div><div class="nav"><button data-nav="Settings" class="'+(page==='Settings'?'active':'')+'">'+ic('settings')+'Settings</button><button data-nav="Users" class="'+(page==='Users'?'active':'')+'">'+ic('users')+'Users</button><button data-nav="Audit log" class="'+(page==='Audit log'?'active':'')+'">'+ic('file')+'Audit log</button></div>':'');
 }
 function render(){
   if(!state)return;
+  predictionUnmount();
   let u=state.user,live=(state.cameras||[]).filter(isLive).length;
   document.getElementById('app').innerHTML='<div class="shell"><aside class="side" id="side">'+logo+nav()+
     '<div class="side-foot"><div class="health"><b><span class="dot '+(live?'':'off')+'"></span>'+(live?'Monitoring active':'Monitoring idle')+'</b><small>'+live+' live camera'+(live===1?'':'s')+'</small></div>'+
@@ -111,6 +113,7 @@ function render(){
     '<div class="work"><header class="top"><div class="row"><button class="icon-btn mobile" data-act="menu" aria-label="Menu">'+ic('menu')+'</button><div class="crumb">Workspace '+ic('chevron')+' <b>'+e(page)+'</b></div></div>'+
     '<div class="row">'+(network()?'<button class="icon-btn" data-nav="Notifications" aria-label="Notifications">'+ic('bell')+unreadCount()+'</button>':'')+(network()?btn(buzzerOn?'Sound armed':'Arm emergency sound','toggle-buzzer','bell',buzzerOn?'soft':'btn'):'')+'<span class="clock" id="clock"></span><span class="pill"><span class="dot"></span>LIVE SYSTEM</span></div></header><main>'+content()+'</main></div></div>';
   updateClock();refreshFrames();updateEmergencyOverlay();if(page==='Geographic map')geoMount();
+  if(page==='Predicted location')predictionMount();
 }
 function head(title,sub,action=''){return '<div class="page-head"><div><h1>'+e(title)+'</h1><p>'+e(sub)+'</p></div>'+action+'</div>'}
 function metric(name,val,note,icon,cl=''){return '<div class="metric"><div class="metric-top">'+e(name)+'<span class="metric-icon '+cl+'">'+ic(icon)+'</span></div><strong>'+e(val)+'</strong><small>'+e(note)+'</small></div>'}
@@ -120,13 +123,13 @@ function content(){
   if(page==='Camera network')return camerasPage();
   if(page==='Recordings')return recordingsPage();
   if(page==='Geographic map')return geoPage();
+  if(page==='Predicted location')return '<div id="prediction-root"></div>';
   if(page==='Detection log')return detectionsPage();
   if(page==='Notifications')return notificationsPage();
-  if(page==='Incidents')return incidentsPage();
-  if(page==='Sightings'||page==='My sightings')return sightingsPage();
+  if(page==='Incidents')return operationIncidents();
+  if(page==='Sightings'||page==='My sightings')return operationSightings();
   if(page==='Warnings')return warningsPage();
-  if(page==='Response teams'||page==='My tasks')return tasksPage();
-  if(page==='Report sighting')return sightingForm();
+  if(page==='Report sighting')return operationSightings();
   if(page==='Settings')return settingsPage();
   if(page==='Users')return usersPage();
   if(page==='Audit log')return auditPage();
@@ -142,7 +145,7 @@ function overview(){
     metric('Outside emergencies',count('Emergency zone'),'Pending review','alert','red')+
     metric('Home cameras',cams.filter(c=>(c.zone||1)===1).length,'Live view only','eye','high')+
     metric('Open incidents',(state.incidents||[]).filter(i=>i.status==='Open').length,'Confirmed cases','shield')+'</div>'+
-    '<div class="split"><section class="panel">'+panelHead('Camera monitor','Live source frames and tiger bounding boxes',(admin()||state.user.role==='citizen')?btn('Add camera','add-camera','plus','btn'):'')+
+    '<div class="split"><section class="panel">'+panelHead('Camera monitor','Live source frames and tiger bounding boxes',btn('Add camera','add-camera','plus','btn'))+
     (cams.length?feedGrid(cams):'<div class="empty-feed"><div class="empty-inner"><div class="viewfinder">'+ic('camera')+'</div><h3>No cameras connected</h3><p>Add a camera source and configure a tiger model to start live monitoring.</p>'+
       (admin()?btn('Configure model','go-settings','settings','soft'):'')+'</div></div>')+
     '<div class="panel-foot"><button class="link" data-nav="Camera network">Open camera network '+ic('chevron')+'</button></div></section>'+
@@ -173,7 +176,7 @@ function activity(d){
     tag(d.level,levelClass(d.level))+'<p>'+e(cam?.name||d.camera_name||'Camera')+' · '+Math.round(d.confidence*100)+'%</p><p>'+fmt(d.at)+'</p></span></button>';
 }
 function camerasPage(){
-  return head('Camera network','Manage connected sources and inspect live frames.',(admin()||state.user.role==='citizen')?btn('Add camera','add-camera'):'')+
+  return head('Camera network','Manage connected sources and inspect live frames.',btn('Add camera','add-camera'))+
     '<section class="panel">'+panelHead('Camera sources','Server sources run continuously. Browser webcams require an open connected tab.')+
     ((state.cameras||[]).length?feedGrid(state.cameras):'<div class="empty-note">No camera sources configured.</div>')+'</section>';
 }
@@ -184,22 +187,65 @@ async function loadRecordings(older=false){
   let r=await api('recordings?'+params.toString());
   savedRecordings=older?[...savedRecordings,...r.recordings]:r.recordings;
 }
+async function cleanRecordingHistory(period,cameraId,confirmed){
+  try{
+    return await api('recordings/cleanup',{period,camera_id:cameraId,confirmed});
+  }catch(err){
+    if(err.status!==405&&err.status!==404)throw err;
+  }
+  // Older servers support deleting a saved segment through the original route.
+  const now=Date.parse(state.time)/1000;
+  if(!confirmed||!Number.isFinite(now))throw Error('Restart WildlifeSafe to enable history cleanup.');
+  let before=period==='older_30_minutes'?now-1800:now;
+  let cutoff=period==='last_24_hours'?now-86400:-Infinity;
+  let ids=new Set();
+  while(true){
+    let params=new URLSearchParams({before:String(before)});
+    if(cameraId!==null)params.set('camera_id',String(cameraId));
+    let page=await api('recordings?'+params.toString());
+    let rows=page.recordings||[];
+    if(rows.length&&!Object.prototype.hasOwnProperty.call(rows[0],'can_delete')){
+      throw Error('Restart WildlifeSafe to enable history cleanup.');
+    }
+    for(let r of rows){
+      if(r.started>=cutoff&&r.started<before&&r.can_delete)ids.add(r.id);
+    }
+    if(rows.length<200)break;
+    let next=rows[rows.length-1].started;
+    if(!Number.isFinite(next)||next>=before||next<=cutoff)break;
+    before=next;
+  }
+  let deleted=0,failed=0;
+  for(const id of ids){
+    try{await api('recordings/'+encodeURIComponent(id)+'/delete',{});deleted++}
+    catch(err){
+      if(err.status===405||err.status===404){
+        if(!deleted)throw Error('Restart WildlifeSafe to enable history cleanup.');
+      }
+      failed++;
+    }
+  }
+  return {deleted,failed};
+}
 function recordingsPage(){
-  return head('Recordings','Play saved video from connected cameras.',btn('Refresh','refresh-recordings','radio','btn'))+
+  let managed=admin()||(state.cameras||[]).some(c=>c.owner_id===state.user.id);
+  return head('Recordings','Play saved video from connected cameras.',
+    '<div class="actions">'+btn('Refresh','refresh-recordings','radio','btn')+
+    (managed?btn('Clean up history','cleanup-recordings','x','danger'):'')+'</div>')+
     '<section class="panel"><div class="body">'+select('Camera','recording-camera',[['','All cameras'],...(state.cameras||[]).map(c=>[c.id,c.name])]).replace('value="'+e(recordingCamera)+'"','value="'+e(recordingCamera)+'" selected')+
-    '<p class="muted">Videos appear after each recording segment closes, usually within one minute.</p>'+
+    '<p class="muted">Videos appear after each segment closes and are automatically deleted after 24 hours.</p>'+
     (savedRecordings.length?savedRecordings.map(r=>'<div class="list-row"><div><h3>'+e(r.camera_name)+'</h3><p>'+e(r.location)+' · '+fmt(r.started*1000)+' · '+Math.round(r.duration)+' seconds</p></div>'+
-      btn('Play video','play-recording','eye','btn',r.id)+'</div>').join(''):'<div class="empty-note">No saved recordings yet.</div>')+
+      '<div class="actions">'+btn('Play video','play-recording','eye','btn',r.id)+'</div></div>').join(''):'<div class="empty-note">No saved recordings yet.</div>')+
     (savedRecordings.length>=200?'<div class="actions">'+btn('Load older','older-recordings','file','btn')+'</div>':'')+'</div></section>';
 }
 function detectionsPage(){
   return head('Detection log','Review and manage saved tiger captures.')+
     '<section class="panel">'+panelHead('Captured events','Original evidence and model scores are retained.')+
-    ((state.detections||[]).map(d=>'<div class="list-row"><div>'+tag(d.level,levelClass(d.level))+
+    (ops()?historyControls('detections'):'')+
+    ((state.detections||[]).map(d=>'<div class="list-row"><div>'+(ops()?historyCheck('detections',d.id):'')+tag(d.level,levelClass(d.level))+
       '<h3>'+e(d.camera_name||'Camera')+'</h3><p>'+fmt(d.at)+' · '+e(d.status)+'</p>'+
       (d.notes?'<p>'+e(d.notes)+'</p>':'')+'</div><div class="actions">'+
-      btn('View','evidence','eye','btn',d.id)+(ops()?btn('Edit','edit-detection','settings','btn',d.id)+
-      btn('Delete','delete-detection','x','danger',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No captured detections.</div>')+'</section>';
+      btn('View','evidence','eye','btn',d.id)+(ops()?btn('Delete','delete-detection','x','danger',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No captured detections.</div>')+'</section>';
 }
 function visibleNotifications(){
   return (state.detections||[]).filter(d=>['Emergency zone','Entrance observation'].includes(d.level)&&!state.notification_meta?.[String(d.id)]?.hidden);
@@ -211,27 +257,167 @@ function responseGuidance(d){
     'Forest Checkpost Camera':'Review the checkpost feed and notify the duty officer.',
     'Residential Area Camera':'Notify local authorities and follow the community warning procedure.',
     'Highway Crossing Camera':'Notify the responsible road authority and review the crossing from a safe location.'
-  })[d.camera_type]||'Review the live camera and contact the responsible response team.';
+  })[d.camera_type]||'Review the live camera and contact the responsible forest authority.';
 }
-function unreadCount(){
-  let n=visibleNotifications().filter(d=>!(state.read_notifications||[]).includes(d.id)).length;
-  return n?'<span class="unread-badge">'+n+'</span>':'';
+function unreadCount(){return ''}
+let notificationQuery='',notificationType='all';
+function notificationRows(){
+  let rows=[
+    ...visibleNotifications().map(d=>({kind:'notifications',id:d.id,at:d.at,title:'Tiger detected · '+(d.camera_location||d.camera_name||'Camera'),message:responseGuidance(d),data:d})),
+    ...(state.operations?.notifications||[]).map(d=>({kind:'activity',id:d.id,at:d.at,title:d.kind,message:d.message,data:d})),
+    ...(state.alerts||[]).filter(d=>d.level==='Public warning').map(d=>({kind:'public',id:d.id,at:d.at,title:'Public warning · '+d.area,message:d.message,data:d}))
+  ];
+  let q=notificationQuery.trim().toLowerCase();
+  return rows.filter(r=>(notificationType==='all'||r.kind===notificationType)&&
+    (!q||[r.title,r.message,r.at,r.data.camera_name].join(' ').toLowerCase().includes(q)))
+    .sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+}
+function notificationList(){
+  return notificationRows().map(r=>{
+    let d=r.data,key=r.kind+':'+r.id;
+    let selectable=r.kind!=='public';
+    return '<div class="list-row"><div>'+(selectable?'<label class="check history-check"><input type="checkbox" data-notice-select="'+e(key)+'" '+(historySelection[r.kind].has(r.id)?'checked':'')+'> Select</label>':'')+
+      tag(r.kind==='public'?'Public warning':r.kind==='activity'?d.kind:d.level,r.kind==='public'?'red':'')+
+      '<h3>'+e(r.title)+'</h3><p>'+e(r.message)+'</p><p>'+fmt(r.at)+'</p></div><div class="actions">'+
+      (r.kind==='notifications'?btn('View','evidence','eye','btn',r.id)+
+       (ops()&&d.level==='Emergency zone'&&!d.acknowledged_at?btn('Acknowledge & warn','ack-emergency','check','primary',r.id):''):'')+
+      (r.kind==='activity'&&d.sighting_id?opBtn('Sighting','sighting',d.sighting_id):'')+
+      (r.kind==='activity'&&d.incident_id?opBtn('Case','incident',d.incident_id):'')+'</div></div>';
+  }).join('')||'<div class="empty-note">No matching notifications.</div>';
 }
 function notificationsPage(){
-  let ds=visibleNotifications(),read=state.read_notifications||[];
-  return head('Notifications','Camera alerts are saved here for each operator.',
+  return head('Notifications','Search all camera, activity and public warning messages.',
     btn(buzzerOn?'Mute sound':'Arm emergency sound','toggle-buzzer','bell','btn'))+
-    '<div class="actions">'+btn('Test sound','test-buzzer','radio','btn')+btn('Mark all read','read-all','check','btn')+'</div>'+
-    '<section class="panel section">'+(ds.map(d=>'<div class="list-row"><div>'+tag(d.level,levelClass(d.level))+
-      (!read.includes(d.id)?' '+tag('Unread','high'):'')+'<h3>Tiger detected · '+e(d.camera_location||d.camera_name||'Camera')+'</h3><p>'+e(d.camera_type||d.camera_name||'Camera')+' · '+fmt(d.at)+'</p>'+
-      (d.level==='Entrance observation'?'<p>Gate status at detection: '+e(d.gate_state||'Unknown')+'</p>':'')+
-      '<p>'+e(responseGuidance(d))+'</p>'+
-      (state.notification_meta?.[String(d.id)]?.note?'<p>'+e(state.notification_meta[String(d.id)].note)+'</p>':'')+'</div>'+
-      '<div class="actions">'+btn('View','evidence','eye','btn',d.id)+btn('Edit note','edit-notification','settings','btn',d.id)+
-      btn('Delete','delete-notification','x','danger',d.id)+
-      (ops()&&d.level==='Emergency zone'&&!d.acknowledged_at?btn('Acknowledge','ack-emergency','check','primary',d.id):'')+
-      (!read.includes(d.id)?btn('Mark read','read-one','check','btn',d.id):'')+'</div></div>').join('')||'<div class="empty-note">No notifications.</div>')+'</section>';
+    '<div class="actions">'+btn('Test sound','test-buzzer','radio','btn')+'</div>'+
+    '<section class="panel section"><div class="body"><div class="columns">'+
+    '<div class="field"><label>Search notifications</label><input id="notice-search" value="'+e(notificationQuery)+'" placeholder="Search location or message"></div>'+
+    '<div class="field"><label>Notification type</label><select id="notice-type">'+
+    [['all','All notifications'],['notifications','Camera'],['activity','Sighting and incident'],['public','Public warnings']].map(([v,l])=>'<option value="'+v+'" '+(v===notificationType?'selected':'')+'>'+l+'</option>').join('')+
+    '</select></div></div><div class="actions"><label class="check"><input type="checkbox" id="notice-all"> Select shown</label>'+
+    '<button class="btn danger" id="notice-delete">Delete selected</button>'+
+    '<button class="btn" id="notice-cleanup">Clean up notifications</button></div></div>'+
+    '<div id="notice-list">'+notificationList()+'</div></section>';
 }
+function refreshNoticeList(){
+  let list=document.getElementById('notice-list');if(!list)return;
+  list.innerHTML=notificationList();
+  let checks=[...list.querySelectorAll('[data-notice-select]')],all=document.getElementById('notice-all');
+  if(all){all.checked=!!checks.length&&checks.every(c=>c.checked);all.indeterminate=checks.some(c=>c.checked)&&!all.checked}
+}
+document.addEventListener('input',ev=>{
+  if(ev.target.id==='notice-search'){notificationQuery=ev.target.value;refreshNoticeList()}
+});
+document.addEventListener('change',ev=>{
+  let el=ev.target;
+  if(el.id==='notice-type'){notificationType=el.value;refreshNoticeList()}
+  function setNotice(key,checked){
+    let [kind,id]=key.split(':');if(!historySelection[kind])return;
+    if(checked)historySelection[kind].add(+id);else historySelection[kind].delete(+id);
+  }
+  if(el.dataset.noticeSelect){setNotice(el.dataset.noticeSelect,el.checked);refreshNoticeList()}
+  if(el.id==='notice-all'){
+    document.querySelectorAll('[data-notice-select]').forEach(c=>setNotice(c.dataset.noticeSelect,el.checked));
+    refreshNoticeList();
+  }
+});
+document.addEventListener('click',ev=>{
+  if(ev.target.id==='notice-delete'){
+    let count=historySelection.notifications.size+historySelection.activity.size;
+    if(!count){toast('Select notifications first',true);return}
+    modal('Delete selected notifications','<p>Hide '+count+' notifications from your account?</p>'+
+      '<button class="danger" id="confirm-notice-delete">Confirm deletion</button>');
+  }
+  if(ev.target.id==='confirm-notice-delete'){
+    let button=ev.target;button.disabled=true;
+    (async()=>{try{
+      for(let kind of ['notifications','activity']){
+        let ids=[...historySelection[kind]];if(!ids.length)continue;
+        await api('history/cleanup',{kind,period:'selected',ids,confirmed:true});historySelection[kind].clear();
+      }
+      close();await refresh(true);toast('Selected notifications removed');
+    }catch(err){toast(err.message,true);button.disabled=false}})();
+  }
+  if(ev.target.id==='notice-cleanup'){
+    modal('Clean up notifications','<form id="notice-cleanup-form">'+
+      select('History type','kind',[['notifications','Camera notifications'],['activity','Sighting and incident notifications']])+
+      select('Period','period',[['older_30_minutes','Older than 30 minutes'],['older_24_hours','Older than 24 hours'],['last_24_hours','Last 24 hours'],['older_7_days','Older than 7 days']])+
+      '<label class="check"><input type="checkbox" required> Confirm cleanup</label>'+submit('Clean up')+'</form>');
+  }
+});
+document.addEventListener('submit',async ev=>{
+  if(ev.target.id!=='notice-cleanup-form')return;
+  ev.preventDefault();let b=Object.fromEntries(new FormData(ev.target));
+  try{let r=await api('history/cleanup',{...b,confirmed:true});close();await refresh(true);toast(r.changed+' notifications removed')}
+  catch(err){toast(err.message,true)}
+});
+const historySelection={notifications:new Set(),activity:new Set(),detections:new Set()};
+function historyIds(kind){
+  return (kind==='notifications'?visibleNotifications():kind==='activity'?(state.operations?.notifications||[]):(state.detections||[])).map(x=>x.id);
+}
+function historyCheck(kind,id){
+  return '<label class="check history-check"><input type="checkbox" data-history-check="'+kind+'" value="'+id+'" '+
+    (historySelection[kind].has(id)?'checked':'')+'> Select</label>';
+}
+function historyControls(kind){
+  const valid=new Set(historyIds(kind));
+  for(const id of historySelection[kind])if(!valid.has(id))historySelection[kind].delete(id);
+  return '<div class="history-tools actions"><label class="check"><input type="checkbox" data-history-all="'+kind+'" '+
+    (valid.size&&historySelection[kind].size===valid.size?'checked':'')+'> Select all shown</label>'+
+    '<button type="button" class="btn danger" data-history-action="selected" data-history-kind="'+kind+'" '+
+    (!historySelection[kind].size?'disabled':'')+'>Delete selected ('+historySelection[kind].size+')</button>'+
+    '<button type="button" class="btn" data-history-action="period" data-history-kind="'+kind+'">Clean up history</button></div>';
+}
+function updateHistoryControls(kind){
+  const n=historySelection[kind].size,total=historyIds(kind).length;
+  document.querySelectorAll('[data-history-action="selected"][data-history-kind="'+kind+'"]').forEach(b=>{
+    b.disabled=!n;b.textContent='Delete selected ('+n+')';
+  });
+  document.querySelectorAll('[data-history-all="'+kind+'"]').forEach(b=>{
+    b.checked=!!total&&n===total;b.indeterminate=n>0&&n<total;
+  });
+}
+function historyDialog(kind,mode){
+  const n=historySelection[kind].size;
+  if(mode==='selected'&&!n)return;
+  const label=kind==='detections'?'detection log':kind==='activity'?'activity notifications':'camera notifications';
+  const periods=kind==='detections'?
+    [['older_24_hours','Older than 24 hours'],['older_7_days','Older than 7 days'],['older_30_days','Older than 30 days'],['older_30_minutes','Older than 30 minutes']]:
+    [['older_30_minutes','Older than 30 minutes'],['older_24_hours','Older than 24 hours'],['last_24_hours','From the last 24 hours'],['older_7_days','Older than 7 days']];
+  modal('Clean up '+label,'<p>'+(kind==='detections'?'Entries leave the active log. Linked evidence is retained, and unacknowledged emergencies are protected.':
+    'These notifications will be hidden from your account only. Original records and emergency alerts remain available.')+'</p>'+
+    '<form data-history-form="'+kind+'" data-mode="'+mode+'">'+
+    (mode==='selected'?'<p><b>'+n+' selected records</b></p>':select('Cleanup period','period',periods))+
+    '<label class="check"><input type="checkbox" required> I confirm this cleanup.</label>'+
+    '<div class="actions"><button type="submit" class="danger">Confirm cleanup</button></div></form>');
+}
+document.addEventListener('change',ev=>{
+  const el=ev.target;
+  if(el.dataset.historyCheck){
+    const kind=el.dataset.historyCheck,id=Number(el.value);
+    if(el.checked)historySelection[kind].add(id);else historySelection[kind].delete(id);
+    updateHistoryControls(kind);
+  }
+  if(el.dataset.historyAll){
+    const kind=el.dataset.historyAll;
+    historySelection[kind]=new Set(el.checked?historyIds(kind):[]);
+    document.querySelectorAll('[data-history-check="'+kind+'"]').forEach(c=>c.checked=el.checked);
+    updateHistoryControls(kind);
+  }
+});
+document.addEventListener('click',ev=>{
+  const b=ev.target.closest('[data-history-action]');if(b)historyDialog(b.dataset.historyKind,b.dataset.historyAction);
+});
+document.addEventListener('submit',async ev=>{
+  const f=ev.target.closest('[data-history-form]');if(!f)return;
+  ev.preventDefault();
+  const kind=f.dataset.historyForm,button=f.querySelector('button[type=submit]');button.disabled=true;
+  try{
+    const r=await api('history/cleanup',{kind,confirmed:true,period:f.dataset.mode==='selected'?'selected':f.elements.period.value,
+      ids:[...historySelection[kind]]});
+    historySelection[kind].clear();close();await refresh(true);
+    toast(r.changed+' records cleaned'+(r.skipped?' · '+r.skipped+' active emergencies protected':''),!!r.skipped);
+  }catch(err){toast(err.message,true);button.disabled=false}
+});
 function incidentsPage(){
   return head('Incidents','Confirmed cases and response coordination.')+
     '<section class="panel">'+((state.incidents||[]).map(i=>'<div class="list-row"><div>'+tag(i.status,i.status==='Open'?'red':'')+'<h3>'+e(i.title)+'</h3><p>'+fmt(i.opened)+'</p></div>'+
@@ -247,13 +433,25 @@ function sightingsPage(){
 }
 function warningsPage(){
   return head('Public warnings','Approved messages and all-clear notices.')+
-    '<section class="panel">'+((state.alerts||[]).map(a=>'<div class="list-row"><div>'+tag(a.level,a.level==='Red alert'?'red':'low')+'<h3>'+e(a.area)+'</h3><p>'+e(a.message)+'</p><p>'+fmt(a.at)+'</p></div></div>').join('')||'<div class="empty-note">No public warnings published.</div>')+'</section>';
+    '<div class="actions"><a class="btn" href="/public-warnings" target="_blank" rel="noopener">Open public warning page</a>'+
+    (auth()?'<button class="btn danger" id="clear-public-history">Clear history</button>':'')+'</div>'+
+    '<section class="panel">'+((state.warning_history||state.alerts||[]).filter(a=>a.level==='Public warning').map(a=>'<div class="list-row"><div>'+tag(a.level,'red')+'<h3>'+e(a.area)+'</h3><p>'+e(a.message)+'</p><p>'+fmt(a.at)+'</p></div></div>').join('')||'<div class="empty-note">No public warnings published.</div>')+'</section>';
 }
-function tasksPage(){
-  return head(page,'Field assignments and progress.')+'<section class="panel">'+
-    ((state.tasks||[]).map(t=>'<div class="list-row"><div><h3>Incident #'+t.incident_id+'</h3><p>'+e(t.name||'Assigned responder')+' · '+fmt(t.at)+'</p>'+tag(t.status)+'</div>'+btn('Update','task','check','btn',t.id)+'</div>').join('')||'<div class="empty-note">No assigned tasks.</div>')+'</section>';
-}
-function personal(){return head('Safety workspace','View your assignments and community updates.')+(state.user.role==='field responder'?tasksPage():warningsPage())}
+document.addEventListener('click',ev=>{
+  if(ev.target.id==='clear-public-history'){
+    modal('Clear public warning history','<p>Remove warnings issued during the selected period from public and dashboard views. Audit records are retained.</p>'+
+      '<form id="clear-public-form">'+select('Period','hours',[['1','Last 1 hour'],['24','Last 24 hours']])+
+      '<label class="check"><input type="checkbox" required> Confirm clearing history</label>'+submit('Clear history')+'</form>');
+  }
+});
+document.addEventListener('submit',async ev=>{
+  if(ev.target.id!=='clear-public-form')return;
+  ev.preventDefault();
+  try{
+    let r=await api('public-warnings/cleanup',{hours:Number(ev.target.elements.hours.value),confirmed:true});
+    close();await refresh(true);toast(r.changed+' public warnings cleared');
+  }catch(err){toast(err.message,true)}
+});
 function settingsPage(){
   return head('Monitoring settings','Configure the local tiger detection model.')+
     '<section class="panel"><div class="body"><div class="notice">The bundled detector runs locally. Reference similarity compares captured crops and does not establish individual identity.</div>'+
@@ -272,7 +470,7 @@ function settingsPage(){
 function usersPage(){
   return head('Users','Manage access to the live workspace.',btn('Create user','add-user'))+
     '<section class="panel table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Actions</th></tr></thead><tbody>'+
-    (state.users||[]).map(u=>'<tr><td>'+e(u.name)+'</td><td>'+e(u.email)+'</td><td>'+tag(u.role)+'</td><td>'+btn('Reset password','reset-user-password','key','btn',u.id)+(u.id!==state.user.id?btn('Remove user','remove-user','x','danger',u.id):'')+'</td></tr>').join('')+'</tbody></table></section>';
+    (state.users||[]).map(u=>'<tr><td>'+e(u.name)+'</td><td>'+e(u.email)+'</td><td>'+tag(u.role==='citizen'?'Citizen (inactive)':u.role)+'</td><td>'+btn('Reset password','reset-user-password','key','btn',u.id)+(u.id!==state.user.id?btn('Change role','change-user-role','users','btn',u.id)+btn('Remove user','remove-user','x','danger',u.id):'')+'</td></tr>').join('')+'</tbody></table></section>';
 }
 function auditPage(){
   return head('Audit log','Recorded system and operator actions.')+'<section class="panel table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th></tr></thead><tbody>'+
@@ -326,11 +524,14 @@ function zoneFields(c={}){
     .replace('value="'+selected+'"','value="'+selected+'" selected')+
     select('Entrance gate status (set by operator)','gate_state',[['Unknown','Unknown'],['Open','Open'],['Closed','Closed']])
       .replace('value="'+(c.gate_state||'Unknown')+'"','value="'+(c.gate_state||'Unknown')+'" selected')+
-    '<div class="field"><label>Route name</label><input name="corridor" maxlength="100" required value="'+e(c.corridor||'')+'"></div>'+
+    select('Linked camera ID (optional)','linked_camera_id',[['','New camera group'],...(state.cameras||[]).filter(x=>x.id!==c.id).map(x=>[x.id,'#'+x.id+' · '+x.name])])+
+    '<p class="muted">The new camera receives its own ID. Select an existing camera to connect their tracking history.</p>'+
+    '<div class="field"><label>Public warning area (general area name)</label><input name="public_area" maxlength="80" placeholder="e.g. North village border" value="'+e(c.public_area||'')+'"></div>'+
+    field('Public warning radius (km)','public_radius_km','number',c.public_radius_km||5,'min="0.1" max="100" step="0.1"')+
     '<p class="muted">Forest entrances send location notifications. Border, checkpost, residential and highway cameras trigger emergency alerts.</p>';
 }
 function cameraTypes(){
-  return state.user.role==='citizen'?[['browser','This browser webcam'],['rtsp','RTSP network camera']]:
+  return !admin()?[['browser','This browser webcam'],['rtsp','RTSP network camera']]:
     [['browser','This browser webcam'],['webcam','Server webcam'],['rtsp','RTSP network camera'],['file','Video file on server']];
 }
 function cameraForm(){
@@ -341,14 +542,14 @@ function cameraForm(){
     '<div class="columns">'+field('Latitude','lat','number','','step="any" min="-85" max="85"')+
     field('Longitude','lon','number','','step="any" min="-180" max="180"')+'</div>'+
     '<div class="actions">'+btn('Use device GPS','gps','pin','btn')+'</div>' +
-    zoneFields()+'<label class="check"><input type="checkbox" name="member_share_consent">Share live view, camera location and captures with all signed-in members</label>'+(state.user.role==='citizen'?'<label class="check"><input type="checkbox" name="share_consent" required>I agree to share this live feed, location and captures with authorized operators.</label>':'')+submit('Add source')+'</form>');
+    zoneFields()+'<label class="check"><input type="checkbox" name="member_share_consent" checked>Share live view, camera location and captures with all signed-in members</label>'+( !admin()?'<label class="check"><input type="checkbox" name="share_consent" required>I agree to share this live feed, location and captures with authorized operators.</label>':'')+submit('Add source')+'</form>');
 }
 function cameraDetail(id){
   let c=(state.cameras||[]).find(x=>x.id===id);if(!c)return;
   modal(c.name,'<div class="frame" style="border-radius:10px">'+
     (c.has_frame?'<img class="live-frame" data-cid="'+id+'" src="/api/cameras/'+id+'/frame?t='+Date.now()+'" alt="Live camera frame">':ic('camera'))+
     tag(c.status,isLive(c)?'low':'high')+'</div><p class="muted" style="margin:10px 0">'+e(c.location)+' · '+e(c.source_type)+' · '+e(c.lat)+', '+e(c.lon)+'</p>'+
-    '<p class="muted">'+e(cameraRole(c))+' · '+e(c.corridor||'No route assigned')+' · Owner: '+e(c.owner_name||'Operations')+'</p>' +
+    '<p class="muted">'+e(cameraRole(c))+' · Camera #'+id+' · Owner: '+e(c.owner_name||'Operations')+'</p>' +
     '<div data-track-cid="'+id+'" style="margin-top:10px">'+liveTrackTags(c)+'</div>'+
     (c.has_frame&&(c.zone||1)!==1&&c.status!=='Live'?'<div class="notice warn" style="margin-top:10px">Preview is live. Tiger detection is unavailable. Configure and validate a tiger model in Settings.</div>':'')+
     '<p class="muted">Member sharing: '+(c.member_shared?'Enabled':'Off')+'</p>'+
@@ -359,7 +560,7 @@ function cameraDetail(id){
       (c.source_type==='browser'&&canStreamCamera(c)&&!browserStreams.has(id)?btn('Connect browser camera','connect-browser','camera','primary',id):'')+
       (c.source_type==='browser'&&canStreamCamera(c)&&browserStreams.has(id)?btn('Choose device','choose-device','camera','btn',id):'')+
       (admin()&&!c.approved?btn('Review and approve','approve-camera','check','primary',id):'')+
-      btn('Edit source','edit-camera','settings','btn',id)+btn('Delete camera','archive-camera','x','danger',id)+
+      btn('Delete camera','archive-camera','x','danger',id)+
       (c.approved&&(canStreamCamera(c)||c.source_type!=='browser'||admin()&&c.enabled)?btn(c.enabled?'Stop monitor':'Start monitor','control',c.enabled?'x':'radio',c.enabled?'btn':'primary',id):'')+'</div>':''),true);
 }
 function liveTrackTags(c){
@@ -406,32 +607,14 @@ function evidenceDetail(id){
 function incidentDetail(id){
   let i=(state.incidents||[]).find(x=>x.id===id);if(!i)return;
   modal('Incident #'+id,tag(i.status,i.status==='Open'?'red':'low')+'<h3 style="margin:12px 0 4px">'+e(i.title)+'</h3><p class="muted">Opened '+fmt(i.opened)+'</p>'+
-    (auth()&&i.status==='Open'?'<div class="actions">'+btn('Assign responder','assign','users','btn',id)+btn('Publish warning','warn','bell','primary',id)+btn('Close case','close-case','check','danger',id)+'</div>':''));
+    (auth()&&i.status==='Open'?'<div class="actions">'+btn('Publish warning','warn','bell','primary',id)+btn('Close case','close-case','check','danger',id)+'</div>':''));
 }
 function actionForm(kind,id){
-  if(kind==='edit-detection'){
-    let d=state.detections.find(x=>x.id===id);
-    modal('Edit detection record','<p class="muted">The original capture and model score remain unchanged.</p><form data-form="edit-detection" data-id="'+id+'">'+
-      '<p>Camera classification: '+e(displayLevel(d.level))+'</p><input type="hidden" name="level" value="'+e(d.level)+'">'+
-      '<div class="field"><label>Operator notes</label><textarea name="notes" maxlength="2000">'+e(d.notes||'')+'</textarea></div>'+submit('Save record')+'</form>');return;
-  }
-  if(kind==='edit-notification'){
-    let note=state.notification_meta?.[String(id)]?.note||'';
-    modal('Edit notification note','<form data-form="edit-notification" data-id="'+id+'"><div class="field"><label>Personal note</label>'+
-      '<textarea name="note" maxlength="1000">'+e(note)+'</textarea></div>'+submit('Save note')+'</form>');return;
-  }
   if(kind==='edit-sighting'){
     let s=state.sightings.find(x=>x.id===id);
     modal('Edit sighting','<form data-form="edit-sighting" data-id="'+id+'">'+field('Latitude','lat','number',s.lat,'step="any" min="-85" max="85"')+
       field('Longitude','lon','number',s.lon,'step="any" min="-180" max="180"')+
       '<div class="field"><label>Observation</label><textarea name="description" required maxlength="1500">'+e(s.description)+'</textarea></div>'+submit('Save sighting')+'</form>');return;
-  }
-  if(kind==='edit-camera'){
-    let c=state.cameras.find(x=>x.id===id);
-    let types=select('Source type','source_type',cameraTypes()).replace('value="'+c.source_type+'"','value="'+c.source_type+'" selected');
-    modal('Edit camera source','<form data-form="edit-camera" data-id="'+id+'">'+field('Camera name','name','text',c.name)+field('Location name','location','text',c.location)+types+
-      '<div class="field"><label>New source (leave blank to keep current source)</label><input name="source" autocomplete="off"></div>'+
-      '<div class="columns">'+field('Latitude','lat','number',c.lat,'step="any" min="-85" max="85"')+field('Longitude','lon','number',c.lon,'step="any" min="-180" max="180"')+'</div>'+zoneFields(c)+submit('Save source')+'</form>');return;
   }
   if(kind==='edit-boundary'){
     let c=state.cameras.find(x=>x.id===id);
@@ -440,17 +623,11 @@ function actionForm(kind,id){
   if(kind==='add-user'){
     modal('Create workspace user','<form data-form="user">'+field('Full name','name')+field('Email','email','email')+
       field('Initial password (at least 12 characters)','password','password','','minlength="12"')+
-      select('Role','role',['administrator','zoo staff','forest authority','field responder','citizen'].map(x=>[x,x]))+submit('Create user')+'</form>');return;
-  }
-  if(kind==='assign'){
-    modal('Assign responder','<form data-form="assign" data-id="'+id+'">'+select('Responder','uid',(state.responders||[]).map(r=>[r.id,r.name]))+submit('Assign')+'</form>');return;
+      select('Role','role',['administrator','zoo staff','forest authority','field responder'].map(x=>[x,x]))+submit('Create user')+'</form>');return;
   }
   if(kind==='warn'){
     modal('Publish public warning','<div class="notice warn">Use a broad area and safety guidance. Do not share exact tiger locations.</div><form data-form="warn" data-id="'+id+'">'+
-      field('Broad area (All areas for all citizens)','area','text','All areas')+
-      '<fieldset id="warning-radius" hidden disabled><legend>Broad area center</legend><div class="columns">'+
-      field('Latitude','lat','number','','step="any" min="-85" max="85"')+field('Longitude','lon','number','','step="any" min="-180" max="180"')+'</div>'+
-      field('Radius in km','radius_km','number','5','step=".1" min=".1" max="100"')+'</fieldset>'+
+      select('Camera location','camera_id',[['','Choose a camera'],...(state.cameras||[]).map(c=>[c.id,'#'+c.id+' · '+(c.public_area||c.location)])])+
       select('Language','language',['English','Tamil','Telugu'].map(x=>[x,x]))+
       '<div class="field"><label>Message</label><textarea name="message" maxlength="1200" required></textarea></div>'+
       '<label class="check"><input type="checkbox" name="approved" required>I approve this public warning.</label>'+submit('Publish warning')+'</form>');return;
@@ -458,9 +635,6 @@ function actionForm(kind,id){
   if(kind==='close-case'){
     modal('Close incident','<form data-form="close" data-id="'+id+'"><p>Closing publishes an all-clear to citizens.</p>'+
       '<label class="check"><input type="checkbox" name="approved" required>I confirm safe return and approve the all-clear.</label>'+submit('Close incident')+'</form>');return;
-  }
-  if(kind==='task'){
-    modal('Update response task','<form data-form="task" data-id="'+id+'">'+select('Status','status',['On the way','On site','Animal seen','Area checked','Capture confirmed'].map(x=>[x,x]))+submit('Update status')+'</form>');return;
   }
   if(kind==='sighting'){
     let s=(state.sightings||[]).find(x=>x.id===id);if(!s)return;
@@ -483,10 +657,11 @@ async function refresh(force=false){
   let s=await api('state'),newSig=JSON.stringify({...s,time:null});
   let hadState=!!state;
   let stateBeforeDetections=(state?.detections||[]).map(d=>d.id);
+  let oldOperations=(state?.operations?.notifications||[]).map(n=>n.id);
   let oldDetections=(state?.emergency_events||[]).map(d=>d.id);
   let oldAlerts=(state?.alerts||[]).map(a=>a.id);
   let changed=newSig!==sig;state=s;sig=newSig;syncEmergencyStream();updateEmergencyOverlay();
-  if(force||(changed&&!dialog&&!geo.editing&&!document.activeElement?.closest('form')))render();
+  if(force||(changed&&page!=='Predicted location'&&!dialog&&!geo.editing&&!document.activeElement?.closest('form')&&document.activeElement?.id!=='notice-search'))render();
   else refreshFrames();
   if(hadState&&s.emergency_events?.some(d=>!oldDetections.includes(d.id))){
     toast('Outside camera: tiger detected');checkSiren();
@@ -498,9 +673,18 @@ async function refresh(force=false){
     if(entrance)toast('Tiger observed at '+(entrance.camera_location||entrance.camera_name)+' · Gate: '+(entrance.gate_state||'Unknown'));
   }
   checkSiren();
-  if(hadState&&s.user.role==='citizen'&&s.alerts?.some(a=>!oldAlerts.includes(a.id))){
-    toast('New community safety message');
-    if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe',{body:'A new community safety message is available.'})}catch(_){}}
+  if(hadState){
+    let notice=(s.operations?.notifications||[]).find(n=>!oldOperations.includes(n.id));
+    if(notice){
+      toast(notice.message);
+      if(buzzerOn&&(/Critical|High|Incident In Progress/.test(notice.kind+' '+notice.message)))playBuzzer();
+      if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe',{body:notice.message})}catch(_){}}
+    }
+  }
+  if(hadState&&s.alerts?.some(a=>a.level==='Public warning'&&!oldAlerts.includes(a.id))){
+    let warning=s.alerts.find(a=>a.level==='Public warning'&&!oldAlerts.includes(a.id));
+    toast('Public warning issued · '+warning.area);
+    if('Notification' in window&&Notification.permission==='granted'){try{new Notification('WildlifeSafe public warning',{body:warning.message})}catch(_){}}
   }
 }
 function authPage(setup){
@@ -512,24 +696,11 @@ function authPage(setup){
     '<form data-form="'+(setup?'setup':'login')+'">'+(setup?field('Full name','name'):'')+field('Email','email','email')+
     field(setup?'Password (12 characters minimum)':'Password','password','password','',setup?'minlength="12"':'')+submit(setup?'Create account':'Sign in')+'</form>'+
     (!setup?'<p class="muted">Use the same WildlifeSafe server address as your administrator. Accounts on another computer or server do not carry over.</p>':'')+
-    (!setup&&registrationAvailable?'<div class="actions">'+btn('Citizen registration','register','plus','btn')+'</div>':'')+'</div></section></div>';
-}
-function registrationPage(){
-  document.getElementById('app').innerHTML='<div class="auth"><section class="auth-art">'+logo+
-    '<div class="auth-copy"><h1>Community safety.</h1><p>Receive location-based wildlife warnings.</p><img src="/static/tiger-mark.svg" alt=""></div><footer>WildlifeSafe Live</footer></section>'+
-    '<section class="auth-form"><div class="auth-inner"><h1>'+(verifyToken?'Verify account':'Citizen registration')+'</h1>'+
-    (verifyToken?'<form data-form="verify">'+submit('Verify email')+'</form>':
-      '<form data-form="register">'+field('Full name','name')+field('Email','email','email')+
-      field('Password (12 characters minimum)','password','password','','minlength="12"')+
-      field('Home latitude','lat','number','','step="any" min="-85" max="85"')+field('Home longitude','lon','number','','step="any" min="-180" max="180"')+
-      '<label class="check"><input type="checkbox" name="consent" required>I consent to storing my approximate home location for safety warnings.</label>'+
-      (!emailVerification?'<p class="muted">Local account registration. Email ownership is not verified.</p>':'')+
-      submit(emailVerification?'Send verification email':'Create citizen account')+'</form>')+
-    '<div class="actions">'+btn('Back to sign in','back-login','chevron','btn')+'</div></div></section></div>';
+    '<p><a href="/public-warnings">View public warnings</a> · <a href="/prediction-public">Public safety map and sighting reports</a></p></div></section></div>';
 }
 async function boot(){
   verifyToken=new URLSearchParams(location.search).get('verify')||'';
-  if(verifyToken){registrationPage();return}
+  if(verifyToken){history.replaceState({},'',location.pathname);verifyToken=''}
   try{await refresh(true);resumeBrowsers()}catch(err){
     if(err.status===401){let b=await api('bootstrap');registrationAvailable=b.registration_available;emailVerification=b.email_verification;authPage(b.setup_required)}
     else toast('Unable to connect to the server',true);
@@ -547,7 +718,7 @@ function stopBrowser(id,forget=false){
   if(forget){let saved=savedBrowsers();delete saved[id];sessionStorage.setItem('ws_browser_sources',JSON.stringify(saved))}
 }
 async function connectBrowser(id,convert=false,device=''){
-  if(!navigator.mediaDevices?.getUserMedia)throw Error('Webcam access requires localhost or HTTPS in a supported browser.');
+  if(!navigator.mediaDevices?.getUserMedia)throw Error('To share this laptop webcam over Wi-Fi, open the trusted HTTPS address from start-lan.bat.');
   stopBrowser(id);
   let stream;
   try{
@@ -620,11 +791,27 @@ document.addEventListener('click',async ev=>{
       modal('Recorded video','<p>'+e(r.camera_name)+' · '+fmt(r.started*1000)+'</p>'+
         '<video controls autoplay playsinline preload="metadata" style="width:100%;max-height:65vh;background:#111" src="/api/recordings/'+e(r.id)+'"></video>',true);return;
     }
+    if(a==='cleanup-recordings'){
+      let cams=(state.cameras||[]).filter(c=>admin()||c.owner_id===state.user.id);
+      modal('Clean up recording history','<p>Permanently remove saved videos and their history entries for the selected cameras.</p>'+
+        '<form data-form="cleanup-recordings">'+
+        select('Camera scope','camera_id',[['','All cameras I manage'],...cams.map(c=>[c.id,c.name])])+
+        select('Delete period','period',[['older_30_minutes','Older than 30 minutes'],['last_24_hours','All recordings from the last 24 hours']])+
+        '<label class="check"><input type="checkbox" name="confirmed" required>I confirm permanent deletion of matching recordings.</label>'+
+        '<div class="actions"><button class="danger" type="submit">Delete matching history</button></div></form>');return;
+    }
     if(a==='close'){close();return}
     if(a==='menu'){document.getElementById('side').classList.toggle('open');return}
     if(a==='profile'){
       modal('Account','<p><b>'+e(state.user.name)+'</b></p><p class="muted">'+e(state.user.email)+' · '+e(state.user.role)+'</p>'+
         '<div class="actions">'+btn('Set home area','home-area','pin','btn')+btn('Enable notifications','notifications','bell','btn')+btn('Sign out','logout','logout','btn')+'</div>');return;
+    }
+    if(a==='change-user-role'){
+      let u=(state.users||[]).find(x=>x.id===id);if(!u)return;
+      modal('Change account role','<p>'+e(u.email)+' will be signed out after the role change.</p>'+
+        '<form data-form="change-user-role" data-id="'+id+'">'+select('Role','role',
+        [...(u.role==='citizen'?[['','Choose a role']]:[]),...['administrator','zoo staff','forest authority','field responder'].map(x=>[x,x])]).replace('value="'+(u.role==='citizen'?'':e(u.role))+'"','value="'+(u.role==='citizen'?'':e(u.role))+'" selected')+
+        submit('Save role')+'</form>');return;
     }
     if(a==='remove-user'){
       let u=(state.users||[]).find(x=>x.id===id);if(!u)return;
@@ -651,7 +838,6 @@ document.addEventListener('click',async ev=>{
         field('Confirm new password','confirm_password','password','','minlength="12" maxlength="256" autocomplete="new-password"')+
         submit('Reset password')+'</form>');return;
     }
-    if(a==='register'){registrationPage();return}
     if(a==='back-login'){verifyToken='';history.replaceState({},'',location.pathname);await boot();return}
     if(a==='home-area'){
       modal('Home area','<form data-form="home-area">'+field('Latitude','lat','number',state.user.lat??'','step="any" min="-85" max="85"')+
@@ -685,12 +871,9 @@ document.addEventListener('click',async ev=>{
       close();await refresh(true);toast('Record removed');return;
     }
     if(a==='ack-emergency'){
-      await api('emergencies/'+id+'/acknowledge',{});await refresh(true);toast('Emergency acknowledged');return;
+      await api('emergencies/'+id+'/acknowledge',{});await refresh(true);toast('Emergency acknowledged and public warning published');return;
     }
-    if(a==='read-all'||a==='read-one'){
-      await api('notifications/read',a==='read-all'?{all:true}:{detection_id:id});
-      await refresh(true);toast('Notifications updated');return;
-    }
+
     if(a==='gps'){
       if(!navigator.geolocation)throw Error('Device location is unavailable');
       let form=el.closest('form');
@@ -747,24 +930,24 @@ document.addEventListener('click',async ev=>{
 document.addEventListener('submit',async ev=>{
   let f=ev.target.closest('form[data-form]');if(!f)return;ev.preventDefault();
   let b=Object.fromEntries(new FormData(f)),kind=f.dataset.form,id=+f.dataset.id;
-  if(kind==='camera'||kind==='edit-camera'){
+  if(kind==='camera'){
     b.zone=b.camera_type==='home'?1:2;
     if(b.camera_type==='home'||b.camera_type==='outside')b.camera_type='';
   }
   let button=f.querySelector('[type=submit]');if(button)button.disabled=true;
   try{
+    if(kind==='cleanup-recordings'){
+      let r=await cleanRecordingHistory(b.period,b.camera_id?Number(b.camera_id):null,!!b.confirmed);
+      close();await loadRecordings();render();toast(r.deleted+' recordings deleted'+(r.failed?', '+r.failed+' could not be removed':''),!!r.failed);return;
+    }
     if(kind==='setup'||kind==='login'){await api(kind,b);page='Overview';sig='';await refresh(true);resumeBrowsers();return}
-    if(kind==='register'){let r=await api('register',{...b,consent:!!b.consent});toast(r.verification_required?'Check your email for the verification link':'Account created. Sign in to continue.');authPage(false);return}
-    if(kind==='verify'){await api('verify',{token:verifyToken});verifyToken='';history.replaceState({},'',location.pathname);await boot();toast('Email verified. Sign in to continue.');return}
     if(kind==='reference'){
       let file=f.elements.image.files[0];
       if(!file||file.size>6000000)throw Error('Choose a PNG or JPEG under 6 MB');
       let image=await new Promise((resolve,reject)=>{let r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)});
       await api('tiger-reference',{image});toast('Reference image updated');render();return;
     }
-    if(kind==='edit-detection')await api('detections/'+id+'/edit',b);
-    else if(kind==='edit-notification')await api('notifications/'+id+'/edit',b);
-    else if(kind==='edit-sighting')await api('sightings/'+id+'/edit',b);
+    if(kind==='edit-sighting')await api('sightings/'+id+'/edit',b);
     else if(kind==='settings')await api('settings',b);
     else if(kind==='home-area')await api('home-area',{...b,consent:!!b.consent});
     else if(kind==='camera'){
@@ -776,16 +959,14 @@ document.addEventListener('submit',async ev=>{
       else toast(r.approved?'Camera added and monitor started':'Camera submitted for administrator approval');
       return;
     }
-    else if(kind==='edit-camera')await api('cameras/'+id+'/edit',b);
     else if(kind==='choose-device'){stopBrowser(id);await connectBrowser(id,false,b.device);return}
     else if(kind==='boundary')await api('cameras/'+id+'/boundary',b);
     else if(kind==='user')await api('users',b);
+    else if(kind==='change-user-role')await api('users/'+id+'/role',b);
     else if(kind==='reset-user-password')await api('users/'+id+'/reset-password',b);
     else if(kind==='sighting'){await api('sightings',b);page=ops()?'Sightings':'My sightings'}
-    else if(kind==='assign')await api('incidents/'+id+'/assign',{uid:+b.uid});
     else if(kind==='warn')await api('incidents/'+id+'/warning',{...b,approved:!!b.approved});
     else if(kind==='close')await api('incidents/'+id+'/close',{approved:!!b.approved});
-    else if(kind==='task')await api('tasks/'+id,b);
     else return;
     close();await refresh(true);toast('Saved successfully');
   }catch(err){toast(err.message,true)}finally{if(button)button.disabled=false}

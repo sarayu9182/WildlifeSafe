@@ -5,14 +5,21 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#153a30">
   <title>WildlifeSafe Live</title>
-  <link rel="stylesheet" href="/static/live.css">
+  <link rel="stylesheet" href="/static/live.css?v=locations-1">
+  <link rel="stylesheet" href="/static/map-libs/leaflet.css">
+  <link rel="stylesheet" href="/static/prediction.css?v=2">
 </head>
 <body>
   <div id="app"></div>
   <div id="dialogs"></div>
   <div id="emergency-overlay" aria-live="assertive"></div>
   <div id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/geo.js"></script>
-  <script src="/static/live.js"></script>
+  <script src="/static/geo.js?v=locations-1"></script>
+  <script src="/static/operations.js?v=locations-1"></script>
+  <script src="/static/map-libs/react.min.js"></script>
+  <script src="/static/map-libs/react-dom.min.js"></script>
+  <script src="/static/map-libs/leaflet.js"></script>
+  <script src="/static/prediction-map.js?v=locations-1"></script>
+  <script src="/static/live.js?v=locations-1"></script>
 </body>
 </html>

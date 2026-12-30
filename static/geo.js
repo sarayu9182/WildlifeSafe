@@ -1,10 +1,13 @@
 /* Interactive Web Mercator map. Tiles are loaded only after operator consent. */
 const geo={center:null,zoom:13,selected:null,editing:false,tiles:localStorage.getItem('ws_map_tiles')==='yes',drag:null};
 function geoPoints(){
-  return [...(state.cameras||[]).map(c=>({key:'camera:'+c.id,kind:'camera',id:c.id,lat:+c.lat,lon:+c.lon,label:c.name,
+  return [...(state.cameras||[]).filter(c=>c.lat!=null&&c.lon!=null).map(c=>({key:'camera:'+c.id,kind:'camera',id:c.id,lat:+c.lat,lon:+c.lon,label:c.name,
       detail:((c.zone||1)===1?'Home camera':'Outside camera')+' - '+c.location,zone:c.zone||1,level:(state.detections||[]).find(d=>d.camera_id===c.id)?.level})),
-    ...(state.sightings||[]).map(s=>({key:'sighting:'+s.id,kind:'sighting',id:s.id,lat:+s.lat,lon:+s.lon,
-      label:'Sighting '+s.id,detail:s.status}))].filter(p=>Number.isFinite(p.lat)&&Number.isFinite(p.lon));
+    ...(state.sightings||[]).filter(s=>['Verified','Escalated to Incident'].includes(s.status)&&s.lat!=null&&s.lon!=null)
+      .map(s=>({key:'sighting:'+s.id,kind:'sighting',id:s.id,lat:+s.lat,lon:+s.lon,label:'Sighting '+s.id,detail:s.status+' · '+(s.location||'')})),
+    ...(state.incidents||[]).filter(i=>i.lat!=null&&i.lon!=null).map(i=>({key:'incident:'+i.id,kind:i.status==='Closed'||i.status==='Resolved'?'resolved':'incident',
+      id:i.id,lat:+i.lat,lon:+i.lon,label:'Incident '+i.id,detail:i.title+' · '+i.status})),
+].filter(p=>Number.isFinite(p.lat)&&Number.isFinite(p.lon));
 }
 function geoProject(lat,lon,z){
   let n=256*Math.pow(2,z),r=Math.max(-85,Math.min(85,lat))*Math.PI/180;
@@ -40,13 +43,15 @@ function geoPage(){
 function geoPanel(){
   let side=document.getElementById('geo-side');if(!side)return;
   let pts=geoPoints(),p=pts.find(x=>x.key===geo.selected);
-  let editable=p&&(p.kind==='sighting'||canManageCamera((state.cameras||[]).find(c=>c.id===p.id)));
+  let sight=p?.kind==='sighting'?(state.sightings||[]).find(s=>s.id===p.id):null;
+  let editable=p&&(sight&&opManage()&&!sight.detection_id&&sight.status!=='Escalated to Incident'||p.kind==='camera'&&canManageCamera((state.cameras||[]).find(c=>c.id===p.id)));
   side.innerHTML=(p?'<div class="geo-selection"><small>Selected location</small><h3>'+e(p.label)+'</h3><p>'+e(p.detail||p.kind)+'</p>'+
     (geo.editing?'<div class="field"><label>Latitude</label><input id="geo-lat" type="number" step="any" min="-85" max="85" value="'+(geo.draft?.lat??p.lat)+'"></div>'+
       '<div class="field"><label>Longitude</label><input id="geo-lon" type="number" step="any" min="-180" max="180" value="'+(geo.draft?.lon??p.lon)+'"></div>'+
       '<p>Click the map or enter coordinates, then save.</p><div class="actions"><button class="primary" data-geo="save">Save location</button><button class="btn" data-geo="cancel">Cancel</button></div>':
       '<p>'+p.lat.toFixed(6)+', '+p.lon.toFixed(6)+'</p>'+(p.level?tag(p.level,levelClass(p.level)):'')+
-      (editable?'<div class="actions"><button class="btn" data-geo="edit">Edit location</button></div>':''))+'</div>':'<p class="muted">Select a marker to inspect or edit its location.</p>')+
+      (editable?'<div class="actions"><button class="btn" data-geo="edit">Edit location</button></div>':'')+
+      (p.kind==='incident'||p.kind==='resolved'?opBtn('View case','incident',p.id):p.kind==='sighting'?opBtn('View sighting','sighting',p.id):''))+'</div>':'<p class="muted">Select a marker to inspect its location.</p>')+
     '<h3 class="geo-list-title">Locations</h3><div class="geo-list">'+pts.map(p=>
       '<button class="geo-list-item '+(p.key===geo.selected?'selected':'')+'" data-geo-key="'+e(p.key)+'"><b>'+e(p.label)+'</b><small>'+e(p.kind)+' · '+e(p.detail||'')+'</small></button>').join('')+
     (!pts.length?'<p class="muted">No locations yet. Add a camera or sighting first.</p>':'')+'</div>';
@@ -97,7 +102,7 @@ function geoDraw(){
     let px=w/2+dx,py=y-top;
     if(px< -25||px>w+25||py< -25||py>h+25)continue;
     html+='<button class="geo-marker '+p.kind+' '+(p.key===geo.selected?'selected':'')+'" data-geo-key="'+e(p.key)+'" title="'+e(p.label)+'" aria-label="'+e(p.label)+'" style="left:'+px+'px;top:'+py+'px">'+
-      (p.kind==='camera'?(p.zone===1?'H':'!'):'S')+'</button>';
+      (p.kind==='camera'?(p.zone===1?'H':'C'):p.kind==='sighting'?'S':p.kind==='incident'?'!':p.kind==='resolved'?'R':'T')+'</button>';
   }
   markerLayer.innerHTML=html;
 }

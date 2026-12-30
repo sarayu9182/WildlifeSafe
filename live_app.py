@@ -2,13 +2,14 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, Response as Raw, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from contextlib import contextmanager
 from io import BytesIO
 import sqlite3, hashlib, hmac, secrets, time, os, json, uuid, math, base64, asyncio, threading, queue, logging
 from monitor import CameraMonitor
 from siren import LocalSiren
+import response_ops
 
 ROOT=Path(__file__).resolve().parent
 DATA=ROOT/"data"
@@ -43,7 +44,7 @@ def queue_comparison(did,frame,box):
 DB=Path(os.getenv("WS_DATABASE",str(DATA/"wildlifesafe_live.db")))
 app=FastAPI(title="WildlifeSafe Live")
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
-ROLES=("administrator","zoo staff","forest authority","field responder","citizen")
+ROLES=("administrator","zoo staff","forest authority","field responder")
 OPS=ROLES[:3]
 AUTH=("administrator","forest authority")
 
@@ -93,16 +94,20 @@ def init():
         """)
         for table, additions in {
             "users":{"disabled":"INTEGER DEFAULT 0"},
-            "cameras":{"camera_type":"TEXT DEFAULT ''","gate_state":"TEXT DEFAULT 'Unknown'","member_shared":"INTEGER DEFAULT 0","archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
+            "cameras":{"public_area":"TEXT DEFAULT ''","public_radius_km":"REAL DEFAULT 5","camera_type":"TEXT DEFAULT ''","gate_state":"TEXT DEFAULT 'Unknown'","member_shared":"INTEGER DEFAULT 0","archived":"INTEGER DEFAULT 0","zone":"INTEGER DEFAULT 1","corridor":"TEXT DEFAULT ''","owner_id":"INTEGER","approved":"INTEGER DEFAULT 1","shared":"INTEGER DEFAULT 1"},
             "sightings":{"archived":"INTEGER DEFAULT 0"},
             "detections":{"camera_type":"TEXT DEFAULT ''","gate_state":"TEXT DEFAULT 'Unknown'","reference_similarity":"REAL","archived":"INTEGER DEFAULT 0","notes":"TEXT DEFAULT ''"},
         }.items():
             existing={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
             for name,definition in additions.items():
                 if name not in existing: c.execute("ALTER TABLE "+table+" ADD COLUMN "+name+" "+definition)
+        c.execute("UPDATE cameras SET corridor='camera:' || id WHERE corridor IS NULL OR trim(corridor)=''")
         columns={r["name"] for r in c.execute("PRAGMA table_info(alerts)")}
         for name in ("center_lat","center_lon","radius_km"):
             if name not in columns: c.execute("ALTER TABLE alerts ADD COLUMN "+name+" REAL")
+        for name,definition in {"public_visible":"INTEGER DEFAULT 0","detection_id":"INTEGER","expires_at":"REAL","cleared":"INTEGER DEFAULT 0"}.items():
+            if name not in columns: c.execute("ALTER TABLE alerts ADD COLUMN "+name+" "+definition)
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_detection ON alerts(detection_id) WHERE detection_id IS NOT NULL")
 def config():
     with db() as c: cfg=dict(c.execute("SELECT key,value FROM settings").fetchall())
     bundled=ROOT/"models"/"tiger-world.pt"
@@ -121,6 +126,7 @@ def record(cam,level,conf,box,size,frame,track,similarity=None):
     with db() as c:
         did=c.execute("INSERT INTO detections(camera_id,level,confidence,at,track,box,frame_w,frame_h,image,reference_similarity,camera_type,gate_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                   (cam["id"],level,conf,now(),track,json.dumps(box),size[0],size[1],filename,similarity,cam.get("camera_type",""),cam.get("gate_state","Unknown"))).lastrowid
+        response_ops.auto_sighting(c,did,cam,conf,now())
         zone=int(cam.get("zone",1));corridor=str(cam.get("corridor","") or "").strip()
         stamp=time.time();previous=None
         if corridor:
@@ -152,13 +158,43 @@ def save_segment(cid,name,started,duration):
         c.execute("INSERT OR REPLACE INTO recordings VALUES(?,?,?,?)",(name,cid,started,duration))
 recorder=VideoRecorder(RECORDINGS,save_segment)
 monitor.recorder=recorder
+RECORDING_TTL=24*60*60
+cleanup_stop=threading.Event()
+cleanup_thread=None
+
+def remove_recording_file(name):
+    if len(name)!=36 or not name.endswith(".mp4") or any(ch not in "0123456789abcdef" for ch in name[:-4]):
+        raise ValueError("Invalid recording name")
+    (RECORDINGS/name).unlink(missing_ok=True)
+
+def expire_recordings():
+    with db() as c:
+        expired=[r[0] for r in c.execute("SELECT id FROM recordings WHERE started<=?",(time.time()-RECORDING_TTL,))]
+        for name in expired:
+            try:
+                remove_recording_file(name)
+                c.execute("DELETE FROM recordings WHERE id=?",(name,))
+            except (OSError,ValueError):
+                logging.getLogger(__name__).exception("Could not remove expired recording")
+
+def recording_cleanup_loop():
+    while not cleanup_stop.is_set():
+        try: expire_recordings()
+        except Exception: logging.getLogger(__name__).exception("Recording cleanup failed")
+        cleanup_stop.wait(60)
 
 @app.on_event("startup")
 def start_cameras():
+    global cleanup_thread
+    cleanup_stop.clear()
+    cleanup_thread=threading.Thread(target=recording_cleanup_loop,daemon=True)
+    cleanup_thread.start()
     with db() as c: cams=query(c,"SELECT * FROM cameras WHERE enabled=1 AND archived=0 AND approved=1")
     for cam in cams: monitor.start(cam)
 @app.on_event("shutdown")
 def stop_cameras():
+    cleanup_stop.set()
+    if cleanup_thread: cleanup_thread.join(timeout=5)
     monitor.stop_all()
     recorder.stop_all()
     siren.stop()
@@ -167,7 +203,7 @@ def identity(request):
     token=request.cookies.get("ws_session","")
     with db() as c:
         u=c.execute("SELECT u.id,u.name,u.email,u.role,u.lat,u.lon FROM users u JOIN sessions s ON s.uid=u.id WHERE s.token=? AND s.expires>? AND u.disabled=0",(token,time.time())).fetchone()
-    if not u: raise HTTPException(401,"Sign in to continue")
+    if not u or u["role"] not in ROLES: raise HTTPException(401,"Sign in to continue")
     return dict(u)
 def allow(u,roles):
     if u["role"] not in roles: raise HTTPException(403,"Permission denied")
@@ -200,8 +236,7 @@ def home(): return FileResponse(ROOT/"static"/"index.html")
 def bootstrap():
     with db() as c:
         ready=bool(c.execute("SELECT 1 FROM users LIMIT 1").fetchone())
-        return {"setup_required":not ready,"registration_available":ready,
-                "email_verification":bool(os.getenv("WS_SMTP_HOST") and os.getenv("WS_PUBLIC_URL")) or os.getenv("WS_REQUIRE_EMAIL_VERIFICATION")=="1"}
+        return {"setup_required":not ready,"registration_available":False,"email_verification":False}
 @app.post("/api/setup")
 def setup(request:Request,response:Response,b:dict):
     if not request.client or request.client.host not in ("127.0.0.1","::1","testclient"):
@@ -219,6 +254,7 @@ def login(response:Response,b:dict):
     email=email_field(b)
     with db() as c:
         u=c.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
+        if u and u["role"] not in ROLES: u=None
         if u and u["locked"]>time.time(): raise HTTPException(429,"Account temporarily locked")
         if not u or not valid_password(str(b.get("password","")),u["hash"]):
             if u:
@@ -236,60 +272,16 @@ def logout(request:Request,response:Response):
     return {"ok":True}
 
 @app.post("/api/register")
-def register(b:dict):
-    import smtplib
-    from email.message import EmailMessage
-    host=os.getenv("WS_SMTP_HOST");url=os.getenv("WS_PUBLIC_URL","").rstrip("/")
-    if b.get("consent") is not True: raise HTTPException(400,"Location consent is required")
-    name=text_field(b,"name");email=email_field(b);lat,lon=coords(b);pw=new_password(b)
-    if not host or not url:
-        if os.getenv("WS_REQUIRE_EMAIL_VERIFICATION")=="1":
-            raise HTTPException(503,"Email verification is not configured")
-        try:
-            with db() as c:
-                if not c.execute("SELECT 1 FROM users LIMIT 1").fetchone(): raise HTTPException(409,"Complete administrator setup first")
-                c.execute("INSERT INTO users(name,email,role,hash,lat,lon) VALUES(?,?,'citizen',?,?,?)",(name,email,pw,lat,lon))
-                audit(c,name,"Registered local citizen account")
-        except sqlite3.IntegrityError: raise HTTPException(409,"Email already registered")
-        return {"ok":True,"verification_required":False}
-    token=secrets.token_urlsafe(32);digest=hashlib.sha256(token.encode()).hexdigest()
-    with db() as c:
-        if not c.execute("SELECT 1 FROM users LIMIT 1").fetchone(): raise HTTPException(409,"Complete administrator setup first")
-        if c.execute("SELECT 1 FROM users WHERE email=?",(email,)).fetchone(): raise HTTPException(409,"Email already registered")
-        c.execute("INSERT OR REPLACE INTO registrations VALUES(?,?,?,?,?,?,?)",(digest,email,name,pw,lat,lon,time.time()+1800))
-    msg=EmailMessage()
-    msg["From"]=os.getenv("WS_MAIL_FROM","wildlifesafe@localhost");msg["To"]=email
-    msg["Subject"]="Verify your WildlifeSafe account"
-    msg.set_content("Verify your account within 30 minutes: "+url+"/?verify="+token)
-    try:
-        with smtplib.SMTP(host,int(os.getenv("WS_SMTP_PORT","587")),timeout=15) as smtp:
-            smtp.starttls()
-            if os.getenv("WS_SMTP_USER"): smtp.login(os.environ["WS_SMTP_USER"],os.environ["WS_SMTP_PASSWORD"])
-            smtp.send_message(msg)
-    except Exception: raise HTTPException(503,"Verification email could not be sent")
-    return {"ok":True,"verification_required":True}
-
 @app.post("/api/verify")
-def verify(b:dict):
-    digest=hashlib.sha256(str(b.get("token","")).encode()).hexdigest()
-    with db() as c:
-        c.execute("BEGIN IMMEDIATE")
-        r=c.execute("SELECT * FROM registrations WHERE token=? AND expires>?",(digest,time.time())).fetchone()
-        if not r: raise HTTPException(400,"Verification link is invalid or expired")
-        try:
-            c.execute("INSERT INTO users(name,email,role,hash,lat,lon) VALUES(?,?,'citizen',?,?,?)",
-                      (r["name"],r["email"],r["hash"],r["lat"],r["lon"]))
-        except sqlite3.IntegrityError: raise HTTPException(409,"Account already exists")
-        c.execute("DELETE FROM registrations WHERE token=?",(digest,))
-        audit(c,r["name"],"Verified citizen registration")
-    return {"ok":True}
+def registration_closed():
+    raise HTTPException(410,"Public registration is closed. Ask an administrator to create your account.")
 
 def camera_permission(u,cam,write=False):
     if not cam or (cam["archived"] and write): raise HTTPException(404,"Camera not found")
     if u["role"]=="administrator": return
     if not write and u["role"] in OPS and cam["shared"]: return
     if cam["owner_id"]==u["id"]: return
-    if not write and u["role"]=="citizen" and cam["member_shared"] and cam["approved"] and cam["shared"] and not cam["archived"]: return
+    if not write and cam["member_shared"] and cam["approved"] and cam["shared"] and not cam["archived"]: return
     raise HTTPException(403,"Camera access denied")
 
 def get_camera(c,cid):
@@ -297,8 +289,7 @@ def get_camera(c,cid):
 
 def camera_scope(u,alias="c"):
     if u["role"] in OPS: return f"({alias}.shared=1 OR {alias}.owner_id=?)",(u["id"],)
-    if u["role"]=="citizen": return f"({alias}.owner_id=? OR ({alias}.member_shared=1 AND {alias}.approved=1 AND {alias}.shared=1 AND {alias}.archived=0))",(u["id"],)
-    raise HTTPException(403,"Camera access denied")
+    return f"({alias}.owner_id=? OR ({alias}.member_shared=1 AND {alias}.approved=1 AND {alias}.shared=1 AND {alias}.archived=0))",(u["id"],)
 
 def detection_permission(c,u,did):
     d=c.execute("SELECT * FROM detections WHERE id=?",(did,)).fetchone()
@@ -322,7 +313,7 @@ def network_state(c,u,result):
         cam["active_tracks"]=[{"id":t["id"],"level":t["level"],"confidence":t.get("confidence"),"direction":t.get("direction")} for t in monitor.tracking(cam["id"])] if cam["approved"] and frame else []
         cam.pop("source",None)
     result["cameras"]=cams
-    accounts=c.execute("SELECT COUNT(*) FROM users WHERE disabled=0").fetchone()[0] if u["role"] in OPS else 1
+    accounts=c.execute("SELECT COUNT(*) FROM users WHERE disabled=0 AND role IN ('administrator','zoo staff','forest authority','field responder')").fetchone()[0] if u["role"] in OPS else 1
     result["network_summary"]={"cameras":len(cams),"members":len({x["owner_id"] for x in cams if x["owner_id"] is not None}),
                                "registered_accounts":accounts,"live":sum(x["has_frame"] for x in cams)}
     ds=""" FROM detections d JOIN cameras c ON c.id=d.camera_id
@@ -349,19 +340,16 @@ def state(request:Request):
     u=identity(request)
     with db() as c:
         result={"user":u,"time":now(),"model_status":monitor.model_status()}
-        if u["role"] in OPS or u["role"]=="citizen": network_state(c,u,result)
+        network_state(c,u,result)
         if u["role"] in OPS:
             result["incidents"]=query(c,"SELECT * FROM incidents ORDER BY id DESC LIMIT 100")
             result["sightings"]=query(c,"SELECT * FROM sightings WHERE archived=0 ORDER BY id DESC LIMIT 100")
-            result["alerts"]=query(c,"SELECT * FROM alerts ORDER BY id DESC LIMIT 100")
-            result["tasks"]=query(c,"SELECT t.*,u.name FROM tasks t JOIN users u ON u.id=t.uid ORDER BY t.id DESC")
-            result["responders"]=query(c,"SELECT id,name FROM users WHERE role='field responder' AND disabled=0")
+            result["alerts"]=query(c,"SELECT * FROM alerts WHERE cleared=0 ORDER BY id DESC LIMIT 100")
         elif u["role"]=="field responder":
-            result["tasks"]=query(c,"SELECT * FROM tasks WHERE uid=? ORDER BY id DESC",(u["id"],))
-            result["incidents"]=query(c,"SELECT * FROM incidents WHERE id IN (SELECT incident_id FROM tasks WHERE uid=?)",(u["id"],))
+            result["alerts"]=query(c,"SELECT * FROM alerts WHERE public_visible=1 AND cleared=0 ORDER BY id DESC LIMIT 100")
         else:
             result["sightings"]=query(c,"SELECT * FROM sightings WHERE reporter=? AND archived=0 ORDER BY id DESC LIMIT 100",(u["id"],))
-            messages=query(c,"SELECT * FROM alerts ORDER BY id DESC LIMIT 100")
+            messages=query(c,"SELECT * FROM alerts WHERE cleared=0 ORDER BY id DESC LIMIT 100")
             result["alerts"]=[]
             for a in messages:
                 if a["area"]=="All areas" or (u["lat"] is not None and u["lon"] is not None and
@@ -372,6 +360,21 @@ def state(request:Request):
             result["settings"]={k:v for k,v in config().items() if k in ("model_path","confidence","reference_min","zone_window_minutes","confirmation_frames")}
             result["users"]=query(c,"SELECT id,name,email,role FROM users WHERE disabled=0")
             result["audit"]=query(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 100")
+        result["operations"]=app.state.response_snapshot(c,u)
+        if u["role"] in AUTH:
+            result["warning_history"]=query(c,"SELECT * FROM alerts WHERE public_visible=1 AND cleared=0 ORDER BY id DESC LIMIT 100")
+            result["warning_history"].extend(app.state.prediction_alerts(u,all_areas=True))
+        positions=[(r["lat"],r["lon"]) for r in c.execute(
+            "SELECT lat,lon FROM cameras WHERE owner_id=? AND archived=0 AND lat IS NOT NULL AND lon IS NOT NULL",(u["id"],))]
+        if u["lat"] is not None and u["lon"] is not None: positions.append((u["lat"],u["lon"]))
+        result["alerts"]=[a for a in result["alerts"] if a["level"]!="Public warning" or
+            (a.get("center_lat") is not None and a.get("center_lon") is not None and a.get("radius_km") and
+             any(distance_km(p[0],p[1],a["center_lat"],a["center_lon"])<=a["radius_km"] for p in positions))]
+        result["alerts"].extend(app.state.prediction_alerts(u))
+        if u["role"] not in OPS:
+            result["alerts"]=[{k:a.get(k) for k in ("id","level","message","area","language","at","expires_at")} for a in result["alerts"]]
+        result["sightings"]=result["operations"]["sightings"]
+        result["incidents"]=result["operations"]["incidents"]
     return result
 
 def distance_km(lat1,lon1,lat2,lon2):
@@ -403,13 +406,54 @@ def frame(cid:int,request:Request):
 def list_recordings(request:Request,camera_id:int=None,before:float=None):
     u=identity(request)
     scope,args=camera_scope(u)
-    sql="""SELECT r.id,r.camera_id,r.started,r.duration,c.name AS camera_name,c.location
+    sql="""SELECT r.id,r.camera_id,r.started,r.duration,c.name AS camera_name,c.location,c.owner_id
            FROM recordings r JOIN cameras c ON c.id=r.camera_id WHERE """+scope
     params=list(args)
+    sql+=" AND r.started>?";params.append(time.time()-RECORDING_TTL)
     if camera_id is not None: sql+=" AND r.camera_id=?";params.append(camera_id)
     if before is not None: sql+=" AND r.started<?";params.append(before)
     with db() as c:
-        return {"recordings":query(c,sql+" ORDER BY r.started DESC LIMIT 200",params)}
+        rows=query(c,sql+" ORDER BY r.started DESC LIMIT 200",params)
+    for row in rows:
+        row["can_delete"]=u["role"]=="administrator" or row["owner_id"]==u["id"]
+    return {"recordings":rows,"retention_hours":24}
+
+@app.post("/api/recordings/cleanup")
+def cleanup_recordings(request:Request,b:dict):
+    u=identity(request)
+    period=b.get("period")
+    if period not in ("older_30_minutes","last_24_hours") or b.get("confirmed") is not True:
+        raise HTTPException(400,"Select and confirm a cleanup period")
+    camera_id=b.get("camera_id")
+    if camera_id is not None:
+        try: camera_id=int(camera_id)
+        except (ValueError,TypeError): raise HTTPException(400,"Invalid camera")
+    stamp=time.time()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        sql="SELECT r.id FROM recordings r JOIN cameras c ON c.id=r.camera_id WHERE "
+        args=[]
+        if u["role"]=="administrator": sql+="1=1"
+        else: sql+="c.owner_id=?";args.append(u["id"])
+        if camera_id is not None:
+            cam=get_camera(c,camera_id)
+            if not cam: raise HTTPException(404,"Camera not found")
+            if u["role"]!="administrator" and cam["owner_id"]!=u["id"]:
+                raise HTTPException(403,"Only the owner or an administrator can delete recordings")
+            sql+=" AND r.camera_id=?";args.append(camera_id)
+        if period=="older_30_minutes": sql+=" AND r.started<?";args.append(stamp-1800)
+        else: sql+=" AND r.started>=? AND r.started<=?";args.extend((stamp-RECORDING_TTL,stamp))
+        names=[r[0] for r in c.execute(sql,args)]
+        deleted=failed=0
+        for name in names:
+            try: remove_recording_file(name)
+            except (OSError,ValueError):
+                failed+=1
+                continue
+            c.execute("DELETE FROM recordings WHERE id=?",(name,))
+            deleted+=1
+        audit(c,u["name"],"Recording cleanup: "+period+" ("+str(deleted)+" videos)")
+    return {"ok":True,"deleted":deleted,"failed":failed}
 
 @app.get("/api/recordings/{name}")
 def play_recording(name:str,request:Request):
@@ -417,7 +461,7 @@ def play_recording(name:str,request:Request):
     if len(name)!=36 or not name.endswith(".mp4") or any(ch not in "0123456789abcdef" for ch in name[:-4]):
         raise HTTPException(404,"Recording not found")
     with db() as c:
-        row=c.execute("SELECT camera_id FROM recordings WHERE id=?",(name,)).fetchone()
+        row=c.execute("SELECT camera_id FROM recordings WHERE id=? AND started>?",(name,time.time()-RECORDING_TTL)).fetchone()
         if not row: raise HTTPException(404,"Recording not found")
         camera_permission(u,get_camera(c,row["camera_id"]))
     path=RECORDINGS/name
@@ -525,7 +569,6 @@ def zone_fields(b):
     if zone not in (1,2,3,4): raise HTTPException(400,"Zone must be 1 to 4")
     corridor=str(b.get("corridor","") or "").strip()
     if len(corridor)>100: raise HTTPException(400,"Route name is too long")
-    if zone!=1 and not corridor: raise HTTPException(400,"Enter a route name for an outside camera")
     return zone,corridor
 
 CAMERA_TYPES=("Forest Entrance Camera","Village Border Camera","Forest Checkpost Camera",
@@ -544,15 +587,37 @@ def check_home_camera(c,zone,corridor,exclude=None):
                         (corridor,exclude or -1)).fetchone()
         if other: raise HTTPException(409,"This route already has a home camera")
 
+def linked_camera_group(c,u,b,current=None):
+    if "linked_camera_id" not in b:
+        return str(b.get("corridor") or (current["corridor"] if current else "") or "")
+    ident=b.get("linked_camera_id")
+    if ident in (None,""):
+        return ("camera:"+str(current["id"])) if current else ""
+    try: ident=int(ident)
+    except (ValueError,TypeError): raise HTTPException(400,"Invalid linked camera")
+    if current and ident==current["id"]: raise HTTPException(400,"Choose another camera")
+    cam=get_camera(c,ident)
+    if not cam or cam["archived"]: raise HTTPException(404,"Linked camera not found")
+    camera_permission(u,cam)
+    return cam["corridor"] or "camera:"+str(ident)
+
+def warning_radius(b,default=5):
+    try: radius=float(b.get("public_radius_km") or default)
+    except (ValueError,TypeError): raise HTTPException(400,"Invalid public warning radius")
+    if not 0<radius<=100: raise HTTPException(400,"Public warning radius must be at most 100 km")
+    return radius
+
 @app.post("/api/cameras")
 def add_camera(request:Request,b:dict):
-    u=identity(request);allow(u,("administrator","citizen"))
-    member=u["role"]=="citizen"
+    u=identity(request)
+    member=u["role"]!="administrator"
     if member and b.get("share_consent") is not True: raise HTTPException(400,"Consent to share the live feed with operators is required")
     name=text_field(b,"name");loc=text_field(b,"location");lat,lon=coords(b)
     zone,corridor=zone_fields(b)
     kind,gate=camera_profile(b)
     if kind: zone=2
+    public_area=str(b.get("public_area","") or "").strip()[:80]
+    radius=warning_radius(b)
     typ=b.get("source_type");src=text_field(b,"source",1000)
     if member and typ not in ("browser","rtsp"): raise HTTPException(400,"Members can add browser webcams or RTSP cameras")
     approved=0 if member and typ=="rtsp" else 1
@@ -569,10 +634,13 @@ def add_camera(request:Request,b:dict):
     except (TypeError,ValueError): raise HTTPException(400,"Invalid boundary")
     if not .05<=line<=.95: raise HTTPException(400,"Boundary must be between 0.05 and 0.95")
     with db() as c:
+        corridor=linked_camera_group(c,u,b) or corridor
         check_home_camera(c,zone,corridor)
         cid=c.execute("""INSERT INTO cameras(name,location,source_type,source,lat,lon,line,zone,corridor,enabled,owner_id,approved,shared)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)""",(name,loc,typ,src,lat,lon,line,zone,corridor,approved,u["id"],approved)).lastrowid
-        c.execute("UPDATE cameras SET camera_type=?,gate_state=? WHERE id=?",(kind,gate,cid))
+        if not corridor:
+            c.execute("UPDATE cameras SET corridor=? WHERE id=?",("camera:"+str(cid),cid))
+        c.execute("UPDATE cameras SET camera_type=?,gate_state=?,public_area=?,public_radius_km=? WHERE id=?",(kind,gate,public_area,radius,cid))
         if b.get("member_share_consent") is True:
             c.execute("UPDATE cameras SET member_shared=1 WHERE id=?",(cid,))
         audit(c,u["name"],"Added camera "+name)
@@ -587,12 +655,14 @@ def edit_camera(cid:int,request:Request,b:dict):
     zone,corridor=zone_fields(b)
     kind,gate=camera_profile(b)
     if kind: zone=2
+    public_area=str(b.get("public_area","") or "").strip()[:80]
     typ=b.get("source_type")
     src=str(b.get("source","")).strip()
     with db() as c:
         cam=c.execute("SELECT * FROM cameras WHERE id=?",(cid,)).fetchone()
         camera_permission(u,cam,write=True)
-        if u["role"]=="citizen" and typ not in ("browser","rtsp"): raise HTTPException(400,"Invalid member camera source")
+        corridor=linked_camera_group(c,u,b,cam)
+        if u["role"]!="administrator" and typ not in ("browser","rtsp"): raise HTTPException(400,"Invalid member camera source")
         check_home_camera(c,zone,corridor,cid)
         if not src: src=cam["source"]
         if typ=="browser":
@@ -606,12 +676,14 @@ def edit_camera(cid:int,request:Request,b:dict):
         else: raise HTTPException(400,"Invalid source type")
         if cam["enabled"]: monitor.stop(cid)
         approved=cam["approved"]
-        if u["role"]=="citizen" and typ=="rtsp" and (typ!=cam["source_type"] or src!=cam["source"]): approved=0
+        if u["role"]!="administrator" and typ=="rtsp" and (typ!=cam["source_type"] or src!=cam["source"]): approved=0
         if typ=="browser": approved=1
         c.execute("UPDATE cameras SET name=?,location=?,lat=?,lon=?,source_type=?,source=?,zone=?,corridor=?,approved=?,enabled=? WHERE id=?",
                   (name,loc,lat,lon,typ,src,zone,corridor,approved,int(bool(cam["enabled"]) and bool(approved)),cid))
         if "camera_type" in b:
             c.execute("UPDATE cameras SET camera_type=?,gate_state=? WHERE id=?",(kind,gate,cid))
+        if "public_area" in b:
+            c.execute("UPDATE cameras SET public_area=? WHERE id=?",(public_area,cid))
         audit(c,u["name"],"Updated camera "+name)
         updated=dict(c.execute("SELECT * FROM cameras WHERE id=?",(cid,)).fetchone())
     if updated["enabled"]: monitor.start(updated)
@@ -690,12 +762,7 @@ def review(did:int,request:Request,b:dict):
         c.execute("BEGIN IMMEDIATE")
         d=c.execute("SELECT * FROM detections WHERE id=?",(did,)).fetchone()
         if not d or d["status"]!="Pending": raise HTTPException(409,"Detection already reviewed")
-        incident=None
-        if decision=="Confirmed":
-            inc=c.execute("SELECT id FROM incidents WHERE camera_id=? AND status='Open' ORDER BY id DESC LIMIT 1",(d["camera_id"],)).fetchone()
-            incident=inc[0] if inc else c.execute("INSERT INTO incidents(title,camera_id,status,opened) VALUES(?,?,'Open',?)",
-                ("Tiger observation · camera "+str(d["camera_id"]),d["camera_id"],now())).lastrowid
-        c.execute("UPDATE detections SET status=?,incident_id=? WHERE id=?",(decision,incident,did))
+        c.execute("UPDATE detections SET status=? WHERE id=?",(decision,did))
         audit(c,u["name"],decision+" detection "+str(did))
     return {"ok":True}
 
@@ -703,33 +770,39 @@ def review(did:int,request:Request,b:dict):
 def sighting(request:Request,b:dict):
     u=identity(request);lat,lon=coords(b);desc=text_field(b,"description",1500)
     with db() as c:
-        c.execute("INSERT INTO sightings(reporter,description,lat,lon,at,status) VALUES(?,?,?,?,?,'Pending')",(u["id"],desc,lat,lon,now()))
+        sid=c.execute("INSERT INTO sightings(reporter,description,lat,lon,at,status,created,updated) VALUES(?,?,?,?,?,'New',?,?)",(u["id"],desc,lat,lon,now(),now(),now())).lastrowid
+        response_ops.notify(c,"sighting:"+str(sid),"New sighting","Tiger sighting awaiting verification.",sid=sid)
         audit(c,u["name"],"Reported sighting")
     return {"ok":True}
 @app.post("/api/sightings/{sid}/review")
 def review_sighting(sid:int,request:Request,b:dict):
-    u=identity(request);allow(u,OPS)
+    u=identity(request);allow(u,AUTH)
     if b.get("decision") not in ("Verified","Rejected"): raise HTTPException(400,"Invalid decision")
     with db() as c:
-        c.execute("UPDATE sightings SET status=? WHERE id=? AND status='Pending'",(b["decision"],sid))
+        changed=c.execute("UPDATE sightings SET status=?,updated=? WHERE id=? AND status IN ('New','Under Review','Pending')",
+            ("Verified" if b["decision"]=="Verified" else "False Detection",now(),sid)).rowcount
+        if not changed: raise HTTPException(409,"Sighting is not awaiting review")
+        response_ops.notify(c,"sighting-review:"+uuid.uuid4().hex,"Sighting updated","Sighting "+str(sid)+" was reviewed",sid=sid)
         audit(c,u["name"],"Reviewed sighting "+str(sid))
     return {"ok":True}
 @app.post("/api/incidents/{iid}/warning")
 def warning(iid:int,request:Request,b:dict):
     u=identity(request);allow(u,AUTH)
     if b.get("approved") is not True: raise HTTPException(400,"Approval required")
-    msg=text_field(b,"message",1200);area=text_field(b,"area",100)
-    lat=lon=radius=None
-    if area!="All areas":
-        lat,lon=coords(b)
-        try: radius=float(b.get("radius_km"))
-        except (ValueError,TypeError): raise HTTPException(400,"Enter a warning radius")
-        if not 0<radius<=100: raise HTTPException(400,"Radius must be at most 100 km")
+    msg=text_field(b,"message",1200)
+    try: cid=int(b.get("camera_id"))
+    except (ValueError,TypeError): raise HTTPException(400,"Select a camera location")
     # Public messages use broad areas only.
     with db() as c:
+        cam=get_camera(c,cid)
+        if not cam or cam["archived"]: raise HTTPException(404,"Camera not found")
+        camera_permission(u,cam)
+        area=(cam["public_area"] or cam["location"] or "").strip()
+        if not area: raise HTTPException(400,"Set a public area for this camera")
+        lat,lon,radius=cam["lat"],cam["lon"],cam["public_radius_km"] or 5
         if not c.execute("SELECT 1 FROM incidents WHERE id=? AND status='Open'",(iid,)).fetchone(): raise HTTPException(404,"Open incident not found")
-        c.execute("INSERT INTO alerts(incident_id,level,message,area,language,at,center_lat,center_lon,radius_km) VALUES(?,'Red alert',?,?,?,?,?,?,?)",
-                  (iid,msg,area,str(b.get("language","English"))[:20],now(),lat,lon,radius))
+        c.execute("INSERT INTO alerts(incident_id,level,message,area,language,at,center_lat,center_lon,radius_km,public_visible,expires_at) VALUES(?,'Public warning',?,?,?,?,?,?,?,1,?)",
+                  (iid,msg,area,str(b.get("language","English"))[:20],now(),lat,lon,radius,time.time()+3600))
         audit(c,u["name"],"Approved public warning")
     return {"ok":True}
 @app.post("/api/incidents/{iid}/close")
@@ -737,8 +810,10 @@ def close(iid:int,request:Request,b:dict):
     u=identity(request);allow(u,AUTH)
     if b.get("approved") is not True: raise HTTPException(400,"Confirm safe return and approve all-clear")
     with db() as c:
-        changed=c.execute("UPDATE incidents SET status='Closed',closed=? WHERE id=? AND status='Open'",(now(),iid)).rowcount
+        changed=c.execute("UPDATE incidents SET status='Closed',closed=?,updated=? WHERE id=? AND status='Resolved' AND COALESCE(resolution,'')<>''",(now(),now(),iid)).rowcount
         if not changed: raise HTTPException(404,"Open incident not found")
+        event=response_ops.timeline(c,iid,u["id"],"Closed","All-clear approved")
+        response_ops.notify(c,"incident-update:"+str(event),"Incident Closed","Incident "+str(iid)+" is Closed",iid=iid)
         c.execute("INSERT INTO alerts(incident_id,level,message,area,language,at) VALUES(?,'All clear','The incident has been resolved. Follow local authority guidance.','All areas','English',?)",(iid,now()))
         audit(c,u["name"],"Closed incident "+str(iid))
     return {"ok":True}
@@ -754,6 +829,20 @@ def create_user(request:Request,b:dict):
             audit(c,u["name"],"Created user "+email)
     except sqlite3.IntegrityError: raise HTTPException(409,"Email already exists")
     return {"ok":True}
+@app.post("/api/users/{uid}/role")
+def change_user_role(uid:int,request:Request,b:dict):
+    u=identity(request);allow(u,("administrator",))
+    if uid==u["id"]: raise HTTPException(400,"You cannot change your own role")
+    role=b.get("role")
+    if role not in ROLES: raise HTTPException(400,"Invalid role")
+    with db() as c:
+        target=c.execute("SELECT id FROM users WHERE id=? AND disabled=0",(uid,)).fetchone()
+        if not target: raise HTTPException(404,"Account not found")
+        c.execute("UPDATE users SET role=? WHERE id=?",(role,uid))
+        c.execute("DELETE FROM sessions WHERE uid=?",(uid,))
+        audit(c,u["name"],"Changed role for account "+str(uid)+" to "+role)
+    return {"ok":True}
+
 @app.post("/api/users/{uid}/remove")
 def remove_user(uid:int,request:Request,b:dict):
     u=identity(request);allow(u,("administrator",))
@@ -801,27 +890,6 @@ def reset_user_password(uid:int,request:Request,b:dict):
         audit(c,u["name"],"Reset password for "+target["email"])
     return {"ok":True}
 
-@app.post("/api/incidents/{iid}/assign")
-def assign(iid:int,request:Request,b:dict):
-    u=identity(request);allow(u,AUTH)
-    with db() as c:
-        if not c.execute("SELECT 1 FROM incidents WHERE id=? AND status='Open'",(iid,)).fetchone(): raise HTTPException(404,"Open incident not found")
-        if not c.execute("SELECT 1 FROM users WHERE id=? AND role='field responder'",(b.get("uid"),)).fetchone(): raise HTTPException(400,"Select a responder")
-        c.execute("INSERT INTO tasks(incident_id,uid,status,at) VALUES(?,?,'Assigned',?)",(iid,b["uid"],now()))
-        audit(c,u["name"],"Assigned responder")
-    return {"ok":True}
-@app.post("/api/tasks/{tid}")
-def update_task(tid:int,request:Request,b:dict):
-    u=identity(request)
-    if b.get("status") not in ("On the way","On site","Animal seen","Area checked","Capture confirmed"): raise HTTPException(400,"Invalid status")
-    with db() as c:
-        t=c.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone()
-        if not t or not (u["role"] in AUTH or (u["role"]=="field responder" and t["uid"]==u["id"])): raise HTTPException(403,"Task unavailable")
-        c.execute("UPDATE tasks SET status=?,at=? WHERE id=?",(b["status"],now(),tid))
-        audit(c,u["name"],"Updated task "+str(tid))
-    return {"ok":True}
-
-
 @app.post("/api/cameras/{cid}/archive")
 def archive_camera(cid:int,request:Request):
     u=identity(request)
@@ -836,7 +904,9 @@ def archive_camera(cid:int,request:Request):
 def editable_sighting(c,sid,u):
     row=c.execute("SELECT * FROM sightings WHERE id=? AND archived=0",(sid,)).fetchone()
     if not row: raise HTTPException(404,"Sighting not found")
-    if u["role"] not in OPS and (row["reporter"]!=u["id"] or row["status"]!="Pending"):
+    if row["detection_id"] or row["status"]=="Escalated to Incident":
+        raise HTTPException(409,"Camera evidence and linked sightings cannot be changed here")
+    if u["role"] not in AUTH and (row["reporter"]!=u["id"] or row["status"] not in ("New","Pending")):
         raise HTTPException(403,"Permission denied")
     return row
 
@@ -845,7 +915,7 @@ def edit_sighting(sid:int,request:Request,b:dict):
     u=identity(request);lat,lon=coords(b);desc=text_field(b,"description",1500)
     with db() as c:
         editable_sighting(c,sid,u)
-        c.execute("UPDATE sightings SET description=?,lat=?,lon=?,status='Pending' WHERE id=?",(desc,lat,lon,sid))
+        c.execute("UPDATE sightings SET description=?,lat=?,lon=?,status='New',updated=? WHERE id=?",(desc,lat,lon,now(),sid))
         audit(c,u["name"],"Updated sighting "+str(sid))
     return {"ok":True}
 
@@ -900,6 +970,71 @@ def read_notifications(request:Request,b:dict):
             c.execute("INSERT OR IGNORE INTO notification_reads VALUES(?,?)",(u["id"],did))
     return {"ok":True}
 
+@app.post("/api/history/cleanup")
+def cleanup_history(request:Request,b:dict):
+    """Hide personal notices or archive log entries without deleting linked evidence."""
+    u=identity(request)
+    kind=b.get("kind");period=b.get("period");ids=b.get("ids")
+    if kind not in ("notifications","activity","detections") or b.get("confirmed") is not True:
+        raise HTTPException(400,"Confirm the history cleanup")
+    periods={"older_30_minutes":(timedelta(minutes=30),False),
+             "older_24_hours":(timedelta(hours=24),False),
+             "last_24_hours":(timedelta(hours=24),True),
+             "older_7_days":(timedelta(days=7),False),
+             "older_30_days":(timedelta(days=30),False)}
+    if period=="selected":
+        if not isinstance(ids,list) or not ids or len(ids)>5000 or any(type(i) is not int or i<1 for i in ids):
+            raise HTTPException(400,"Select valid records")
+        ids=set(ids)
+    elif period not in periods:
+        raise HTTPException(400,"Select a cleanup period")
+    stamp=datetime.now(timezone.utc)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if kind=="activity":
+            allow(u,response_ops.REVIEWERS)
+            rows=c.execute("""SELECT n.id,n.at FROM operation_notifications n
+                LEFT JOIN operation_hides h ON h.notification_id=n.id AND h.uid=?
+                WHERE n.audience='reviewers' AND h.notification_id IS NULL""",(u["id"],)).fetchall()
+        else:
+            if kind=="detections": allow(u,OPS)
+            scope,args=camera_scope(u)
+            level=("d.level IN ('Emergency zone','Entrance observation')" if kind=="notifications"
+                   else "d.level NOT IN ('Home observation','Zone 1')")
+            extra=(" AND NOT EXISTS (SELECT 1 FROM notification_meta m WHERE m.uid=? AND m.detection_id=d.id AND m.hidden=1)"
+                   if kind=="notifications" else "")
+            rows=c.execute("SELECT d.id,d.at,d.level,EXISTS(SELECT 1 FROM emergency_ack a WHERE a.detection_id=d.id) AS ack "
+                "FROM detections d JOIN cameras c ON c.id=d.camera_id WHERE d.archived=0 AND "+scope+" AND "+level+extra,
+                (*args,u["id"]) if extra else args).fetchall()
+        if period=="selected":
+            available={r["id"] for r in rows}
+            if not ids.issubset(available): raise HTTPException(403,"One or more records are unavailable")
+            rows=[r for r in rows if r["id"] in ids]
+        else:
+            age,recent=periods[period];cutoff=stamp-age
+            def matches(value):
+                try:
+                    dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+                    if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+                    return cutoff<=dt<=stamp if recent else dt<cutoff
+                except (ValueError,TypeError,AttributeError): return False
+            rows=[r for r in rows if matches(r["at"])]
+        changed=skipped=0
+        for r in rows:
+            if kind=="detections":
+                # An active emergency must be acknowledged before leaving the log.
+                if r["level"]=="Emergency zone" and not r["ack"]:
+                    skipped+=1;continue
+                c.execute("UPDATE detections SET archived=1 WHERE id=?",(r["id"],))
+            elif kind=="notifications":
+                c.execute("""INSERT INTO notification_meta(uid,detection_id,hidden) VALUES(?,?,1)
+                    ON CONFLICT(uid,detection_id) DO UPDATE SET hidden=1""",(u["id"],r["id"]))
+            else:
+                c.execute("INSERT OR IGNORE INTO operation_hides VALUES(?,?)",(u["id"],r["id"]))
+            changed+=1
+        audit(c,u["name"],"History cleanup: "+kind+" "+period+" ("+str(changed)+" records)")
+    return {"ok":True,"changed":changed,"skipped":skipped}
+
 @app.post("/api/detections/{did}/edit")
 def edit_detection(did:int,request:Request,b:dict):
     u=identity(request);allow(u,OPS)
@@ -919,6 +1054,10 @@ def edit_detection(did:int,request:Request,b:dict):
 def archive_detection(did:int,request:Request):
     u=identity(request);allow(u,OPS)
     with db() as c:
+        d=detection_permission(c,u,did)
+        if d["level"]=="Emergency zone" and not c.execute(
+            "SELECT 1 FROM emergency_ack WHERE detection_id=?",(did,)).fetchone():
+            raise HTTPException(409,"Acknowledge the emergency before archiving it")
         changed=c.execute("UPDATE detections SET archived=1 WHERE id=? AND archived=0",(did,)).rowcount
         if not changed: raise HTTPException(404,"Detection not found")
         audit(c,u["name"],"Archived detection "+str(did))
@@ -956,7 +1095,7 @@ def map_location(request:Request,b:dict):
             changed=c.execute("UPDATE cameras SET lat=?,lon=? WHERE id=? AND archived=0",(lat,lon,ident)).rowcount
         else:
             editable_sighting(c,ident,u)
-            changed=c.execute("UPDATE sightings SET lat=?,lon=?,status='Pending' WHERE id=? AND archived=0",(lat,lon,ident)).rowcount
+            changed=c.execute("UPDATE sightings SET lat=?,lon=?,status='New',updated=? WHERE id=? AND archived=0",(lat,lon,now(),ident)).rowcount
         if not changed: raise HTTPException(404,"Map marker not found")
         audit(c,u["name"],"Updated map location for "+kind+" "+str(ident))
     return {"ok":True}
@@ -991,14 +1130,53 @@ async def emergency_stream(request:Request):
 def acknowledge_emergency(did:int,request:Request):
     u=identity(request);allow(u,OPS)
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         d=detection_permission(c,u,did)
         if d["level"]!="Emergency zone" or d["archived"]:
             raise HTTPException(404,"Emergency not found")
-        c.execute("INSERT OR IGNORE INTO emergency_ack VALUES(?,?,?)",(did,u["id"],now()))
+        added=c.execute("INSERT OR IGNORE INTO emergency_ack VALUES(?,?,?)",(did,u["id"],now())).rowcount
+        if added:
+            cam=get_camera(c,d["camera_id"])
+            area=((cam["public_area"] or cam["location"] or "").strip() if cam else "") or "Unspecified camera area"
+            msg=("Tiger detected near "+area+". There may be tiger crossing activity in this area. "
+                 "Take immediate precautions. Avoid the area, keep children and animals indoors, "
+                 "and follow local authority guidance. "
+                 "Report sightings to the local forest authority from a safe distance.")
+            c.execute("""INSERT OR IGNORE INTO alerts(incident_id,level,message,area,language,at,public_visible,detection_id,expires_at,center_lat,center_lon,radius_km)
+                VALUES(NULL,'Public warning',?,?,'English',?,1,?,?,?,?,?)""",
+                (msg,area,now(),did,time.time()+3600,cam["lat"] if cam else None,cam["lon"] if cam else None,
+                 (cam["public_radius_km"] or 5) if cam else 5))
+            audit(c,u["name"],"Published public warning for emergency "+str(did))
         c.execute("INSERT OR IGNORE INTO notification_reads VALUES(?,?)",(u["id"],did))
         audit(c,u["name"],"Acknowledged emergency "+str(did))
     siren.stop(did)
-    return {"ok":True}
+    return {"ok":True,"public_warning":True}
+
+@app.get("/api/public-warnings")
+def public_warnings(area:str=""):
+    with db() as c:
+        warnings=query(c,"""SELECT id,level,message,area,at,expires_at FROM alerts
+            WHERE public_visible=1 AND cleared=0 AND expires_at>? ORDER BY id DESC LIMIT 100""",(time.time(),))
+        return {"areas":sorted({w["area"] for w in warnings if w["area"]}),
+                "warnings":[w for w in warnings if area and w["area"]==area]}
+
+@app.post("/api/public-warnings/cleanup")
+def clear_public_warnings(request:Request,b:dict):
+    u=identity(request);allow(u,AUTH)
+    hours=b.get("hours")
+    if type(hours) is not int or hours not in (1,24) or b.get("confirmed") is not True:
+        raise HTTPException(400,"Confirm a one-hour or 24-hour cleanup")
+    cutoff=datetime.now(timezone.utc)-timedelta(hours=hours)
+    with db() as c:
+        count=c.execute("""UPDATE alerts SET cleared=1 WHERE public_visible=1 AND cleared=0
+            AND julianday(at)>=julianday(?) AND julianday(at)<=julianday('now')""",(cutoff.isoformat(),)).rowcount
+        audit(c,u["name"],"Cleared public warning history for last "+str(hours)+" hours")
+    count+=app.state.clear_prediction_warnings(cutoff)
+    return {"changed":count}
+
+@app.get("/public-warnings")
+def public_warnings_page():
+    return FileResponse(ROOT/"static"/"public-warnings.html")
 
 
 @app.post("/api/cameras/{cid}/approve")
@@ -1024,3 +1202,8 @@ def source_review(cid:int,request:Request):
     parsed=urlparse(cam["source"])
     source=parsed._replace(netloc=parsed.netloc.split("@")[-1]).geturl() if cam["source_type"]=="rtsp" else cam["source_type"]
     return {"name":cam["name"],"source":source,"source_type":cam["source_type"]}
+
+response_ops.install(app,db,identity,allow,audit,DB.parent/"operation-photos",camera_permission,get_camera,query,lambda:EVIDENCE)
+
+import prediction
+prediction.install(app,db,identity,allow,monitor,ROOT)

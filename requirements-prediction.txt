@@ -1,0 +1,2 @@
+# Optional PostgreSQL storage for the prediction workspace
+psycopg[binary]>=3.2,<4

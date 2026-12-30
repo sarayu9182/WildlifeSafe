@@ -13,3 +13,5 @@ Thumbs.db
 *.db-wal
 .recording-deps/
 data/recordings/
+data/lan-tls/
+data/operation-photos/
